@@ -1,0 +1,59 @@
+{
+  "name": "pi-qwen4-boost",
+  "version": "0.2.0",
+  "description": "General reasoning and software-engineering accuracy booster for compact-active MoE models (Qwen4-35B-A3B, Qwen3, local reasoning models) in the pi coding agent.",
+  "type": "module",
+  "license": "MIT",
+  "author": "The-3D",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/The-3D/pi-qwen4-boost.git"
+  },
+  "homepage": "https://github.com/The-3D/pi-qwen4-boost#readme",
+  "bugs": {
+    "url": "https://github.com/The-3D/pi-qwen4-boost/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "qwen",
+    "moe",
+    "reasoning",
+    "coding",
+    "verification",
+    "basalt"
+  ],
+  "files": [
+    "extensions",
+    "src",
+    "skills",
+    "examples",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/qwen4-boost.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.8.0",
+    "@types/node": "^22.19.19",
+    "typebox": "^1.3.27",
+    "typescript": "^5.8.3"
+  }
+}

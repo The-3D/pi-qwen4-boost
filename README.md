@@ -1,0 +1,145 @@
+# `pi-qwen4-boost`
+
+General reasoning and multi-file software-engineering accuracy package for [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent), purpose-built for compact-active Mixture-of-Experts reasoning models such as **`Qwen4-35B-A3B`** (`35B` total / `3B` active parameters), **`Qwen3-30B-A3B`**, and local OpenAI-compatible reasoning servers (**Basalt**, **vLLM**, **SGLang**, **llama.cpp**).
+
+100% domain-general and language-agnostic: improves mathematical/logical/combinatorial reasoning, algorithmic design, and multi-file software engineering across Python, TypeScript/JavaScript, Rust, Go, C/C++, and Java.
+
+---
+
+## Head-to-Head Benchmark Results (`Qwen4-35B-A3B-NVFP4` on `pi` v1.8.0)
+
+Evaluated head-to-head against stock `pi` (`--no-extensions --no-skills`) using identical `models.json`, `--thinking high`, and prompts on local `Qwen4-35B-A3B-NVFP4` (Basalt v0.7.0 + `DFlash2`). All coding tasks are graded by external hidden test suites that never exist inside the workspace during agent execution.
+
+### Frontier Suite (`12` Non-Spoon-Fed Hard Reasoning & Realistic Multi-File Coding Tasks)
+
+| Track | Tasks | Stock `pi` | **`pi + pi-qwen4-boost (v0.2)`** | Delta |
+|---|---:|---:|---:|---:|
+| Hard Pure Reasoning (`--no-tools` vs `--tools adversarial_check`, **zero code execution**) | 6 | `5/6` (`83.3%`) | **`6/6` (`100.0%`)** | **`+16.7 pp`** |
+| Realistic Multi-File Software Engineering (`3` Python + `3` TypeScript repos, hidden test suites) | 6 | `3/6` (`50.0%`) | **`6/6` (`100.0%`)** | **`+50.0 pp`** |
+| **Frontier Suite Total** | **12** | `8/12` (`66.7%`) | **`12/12` (`100.0%`)** | **`+33.3 pp`** |
+
+- **Zero regressions** across all `26` tasks (`12/12` Frontier + `12/14` Standard Suite vs `8/12` + `12/14` Stock `pi` = **`24/26` [`92.3%`]** vs **`20/26` [`76.9%`]**, **`+15.4 pp`** overall).
+- **Zero workspace pollution:** `0` untracked scratch test files left behind across all Frontier multi-file repositories (vs stray files left behind in `33%` of repos by stock `pi`).
+
+See [`benchmarks/FRONTIER_RESULTS.md`](./benchmarks/FRONTIER_RESULTS.md) and [`benchmarks/RESULTS.md`](./benchmarks/RESULTS.md) for per-task breakdowns.
+
+---
+
+## Why Compact-Active MoEs Underperform in Stock Harnesses (and How `pi-qwen4-boost` Fixes It)
+
+Models with `~3B` active parameters per token have strong reasoning priors and fast parallel throughput, but exhibit five predictable failure modes in stock coding-agent harnesses:
+
+1. **`16k` Output-Token Starvation (`before_provider_request` Guard)**
+   - Stock `pi` defaults OpenAI-compatible models to `maxTokens: 16384`. Because `<think>` tokens and visible tool-call JSON share `max_tokens`, deep reasoning (`10k–16k` tokens) truncates mid-thought or mid-JSON.
+   - **Fix:** Automatically lifts `max_tokens` / `max_completion_tokens` to `32768` (`49152` on `xhigh`), bounded safely to `50%` of the model's context window, without mutating the message prefix (preserving **100% KV prefix-cache hits**).
+2. **Attention Dilution on Large File Reads (`code_slice` Tool)**
+   - Reading 800+ line files causes `3B`-active attention heads to miss enclosing class state or upstream caller contracts.
+   - **Fix:** `code_slice` extracts the exact numbered symbol body (`Class.method`, `Module::fn`, or `symbol`), top file imports, enclosing class/struct fields & constructor state, and cross-workspace upstream caller windows.
+3. **Parametric Overconfidence & Scratch-File Pollution (`verify_probe` Tool)**
+   - Mental simulation frequently slips on parity, boundary `<` vs `<=`, or language type quirks (`isinstance(True, int)` in Python, `URIError` / microtask ordering in JS/TS), while ad-hoc `write` calls pollute git repos with untracked test scripts.
+   - **Fix:** `verify_probe` executes self-contained `python`, `node` (with native TypeScript `.mts` and relative `./src/...` workspace imports!), or `bash` probes against the workspace root and unconditionally cleans up its ephemeral script file.
+4. **Anchoring Bias vs. Uncalibrated Red-Team Hallucinations (`adversarial_check` Tool)**
+   - Single-sample variance causes anchoring on plausible errors (such as assuming `1/2` symmetry without a constraint-preserving involution, or using shallow `dict(ctx)` instead of `deepcopy`), while naive red-team prompts (*"assume a fatal flaw"*) invent speculative nits that break working code.
+   - **Fix:** `adversarial_check` fires parallel requests via `ctx.modelRegistry.streamSimple`:
+     1. **Unanchored Blind Solver** (solves from scratch without seeing the candidate answer), and
+     2. **Grounded Defect & Aliasing Verifier** (automatically attaches actual modified + sibling workspace files from disk in `code_review` mode),
+     gated by a conditional **Specification Arbitrator** (`CONFIRMED_DEFECT` vs `FALSE_ALARM_IGNORE`) that blocks false alarms before they can cause regressions.
+5. **Unverified Final Edits (`agent_before_settle` Guard + `qwen4-general` Skill)**
+   - Tracks code modifications (`edit` / `write`) per run and triggers a one-shot verification reminder before final settlement if source files were modified without a subsequent passing `verify_probe` or test command.
+
+---
+
+## Installation
+
+### Via `pi install`
+
+```bash
+pi install git:github.com/The-3D/pi-qwen4-boost
+```
+
+### Or in `~/.pi/agent/settings.json` (or `.pi/settings.json`)
+
+```json
+{
+  "packages": [
+    "git:github.com/The-3D/pi-qwen4-boost"
+  ]
+}
+```
+
+For a local checkout:
+
+```bash
+pi -e /path/to/pi-qwen4-boost/extensions/qwen4-boost.ts --skill /path/to/pi-qwen4-boost/skills
+```
+
+---
+
+## Local Reasoning Server Configuration (`models.json`)
+
+Copy [`examples/models.basalt.json`](./examples/models.basalt.json) to `~/.pi/agent/models.json` (works with Basalt, vLLM, SGLang, or llama.cpp OpenAI-compatible endpoints; adjust `baseUrl` and `id` as needed):
+
+```json
+{
+  "providers": {
+    "basalt": {
+      "baseUrl": "http://127.0.0.1:18125/v1",
+      "api": "openai-completions",
+      "apiKey": "local",
+      "models": [
+        {
+          "id": "qwen4-35b",
+          "name": "Qwen4-35B-A3B-NVFP4 (Basalt)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 196608,
+          "maxTokens": 49152,
+          "thinkingLevelMap": {
+            "minimal": "low",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh"
+          },
+          "compat": {
+            "supportsDeveloperRole": false,
+            "maxTokensField": "max_tokens",
+            "thinkingFormat": "openai",
+            "supportsReasoningEffort": true
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+> **Tip:** Run your local inference server with at least `--max-running 4` (parallel slot concurrency `>= 3`) so `adversarial_check`'s parallel blind-solver + grounded-verifier branches share the prompt prefix cache concurrently.
+
+---
+
+## Interactive Controls & Environment Flags
+
+- `/qwen-boost status` — show current boost, token-guard, and verification-guard status in `pi` TUI.
+- `/qwen-boost on` | `/qwen-boost off` — enable or disable hooks dynamically.
+- `/qwen-boost guard-on` | `/qwen-boost guard-off` — toggle the post-edit `agent_before_settle` verification guard.
+- `/qwen-boost force-on` — apply the output-token guard to any model/provider.
+- `--no-qwen-boost` CLI flag or `QWEN_BOOST_DISABLE=1` — disable hooks for a single invocation.
+
+---
+
+## Development & Reproducing Benchmarks
+
+```bash
+npm install
+npm run typecheck
+npm test
+
+# With an OpenAI-compatible Qwen server running on 127.0.0.1:18125:
+python3 benchmarks/run_frontier_benchmark.py --port 18125 --thinking high
+python3 benchmarks/run_benchmark.py --port 18125 --thinking high
+```
+
+## License
+
+MIT
