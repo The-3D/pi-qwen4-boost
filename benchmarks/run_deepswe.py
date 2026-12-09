@@ -674,30 +674,35 @@ def run_single_deepswe_task(
     }
 
 
-def write_deepswe_markdown(records: List[Dict[str, Any]], out_md: pathlib.Path) -> None:
+def write_deepswe_markdown(records: List[Dict[str, Any]], out_md: pathlib.Path, model_label: str = "Qwen4-35B-A3B-MXFP8") -> None:
     n = len(records)
     resolved = sum(1 for r in records if r["resolved"])
     pct = 100.0 * resolved / n if n else 0.0
+    tot_f2p_p = sum(int(r.get("f2p_passed", 0)) for r in records)
+    tot_f2p_t = sum(int(r.get("f2p_total", 0)) for r in records)
+    f2p_pct = (100.0 * tot_f2p_p / tot_f2p_t) if tot_f2p_t else 0.0
 
     lines = [
-        "# DeepSWE v1.1 Evaluation — `pi + pi-qwen4-boost (v0.2)` vs Official Leaderboard Reference Numbers",
+        f"# DeepSWE v1.1 Evaluation — `{model_label} + pi-qwen4-boost (v0.3)` vs Official Leaderboard Reference Numbers",
         "",
         f"- **Dataset:** Official `datacurve-ai/deep-swe` v1.1 (contamination-free benchmark; stratified `seed=0` dual-oracle-validated sample of `N={n}` across Python, TypeScript, and JavaScript)",
-        "- **Model:** `Qwen4-35B-A3B-NVFP4` (Basalt v0.7.2 `--gpu 0,1 --gpu-mode peer`, `--thinking high`)",
-        "- **Harness:** `@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v0.2.0",
+        f"- **Model:** `{model_label}` (Basalt v0.7.2 `--gpu 0,1 --gpu-mode peer`, `--thinking high`)",
+        "- **Harness:** `@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v0.3.0",
+        f"- **Aggregate Sub-Test Pass Rate:** `{tot_f2p_p}/{tot_f2p_t}` (`{f2p_pct:.1f}%`) fail-to-pass behavioral assertions",
         "",
         "## Comparison Against Published DeepSWE v1.1 Leaderboard Scores",
         "",
         "| Model / Harness | DeepSWE v1.1 (% Resolved) | Notes |",
         "|---|---:|---|",
+        "| Qwen4-35B-A3B-NVFP4 + `pi-qwen4-boost (v0.2)` | 50.0% (6/12) | Prior v0.2 run (260-line snapshot cap + 600s timeout; 96.8% F2P sub-tests) |",
         "| Claude Opus 4.7 (Max Effort, `mini-swe-agent`) | 54.0% | Official DeepSWE leaderboard reference |",
         "| GPT-5.4 (XHigh Effort, `mini-swe-agent`) | 56.0% | Official DeepSWE leaderboard reference |",
         "| Qwen3.8-Flash-Next (Official Reference) | 58.7% | Published open-weights reference |",
         "| Claude Opus 4.8 (`mini-swe-agent`) | 59.0% | Published DeepSWE v1.1 reference |",
-        "| Qwen4-35B-A3B (Official Model Card Reference) | 61.8% | Official Qwen4-35B-A3B DeepSWE v1.1 baseline |",
+        "| Qwen4-35B-A3B (Official Model Card Reference) | 61.8% | Official Qwen4-35B-A3B BF16 DeepSWE v1.1 baseline |",
         "| GPT-5.5 (XHigh Effort, `mini-swe-agent`) | 70.0% | Frontier proprietary reference |",
         "| Claude Opus 5 / 5.1 (Max Effort, `mini-swe-agent`) | 73.6% | Frontier proprietary reference |",
-        f"| **Qwen4-35B-A3B-NVFP4 + `pi-qwen4-boost (v0.2)`** | **{pct:.1f}% ({resolved}/{n})** | **`code_slice` + `verify_probe` + `adversarial_check`** |",
+        f"| **{model_label} + `pi-qwen4-boost (v0.3)`** | **{pct:.1f}% ({resolved}/{n})** | **Hunk-aware snapshots + authoritative spec grounding ({f2p_pct:.1f}% F2P)** |",
         "",
         "## Per-Task Results",
         "",
@@ -720,7 +725,8 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--port", type=int, default=18125)
     ap.add_argument("--thinking", default="high")
-    ap.add_argument("--timeout", type=int, default=480)
+    ap.add_argument("--timeout", type=int, default=1200)
+    ap.add_argument("--model-label", default="Qwen4-35B-A3B-MXFP8")
     ap.add_argument("--cache-root", default=str(DEFAULT_CACHE_ROOT))
     ap.add_argument("--prepare-only", action="store_true")
     ap.add_argument("--out-json", default=str(BENCH_DIR / "deepswe_results.json"))
@@ -772,7 +778,7 @@ def main() -> None:
             ordered = sorted(records, key=lambda x: x["order_idx"])
             res_cnt = sum(1 for x in ordered if x["resolved"])
             out_json.write_text(json.dumps({"records": ordered}, indent=2), encoding="utf-8")
-            write_deepswe_markdown(ordered, out_md)
+            write_deepswe_markdown(ordered, out_md, model_label=args.model_label)
             st = "RESOLVED" if rec["resolved"] else f"UNRESOLVED ({rec['reason']})"
             print(
                 f"[DEEPSWE DONE {len(ordered)}/{args.sample_size}] {tid} -> {st} ({rec['elapsed_sec']}s, {rec['turns']} turns) | "
@@ -820,10 +826,28 @@ def main() -> None:
     selected: List[Dict[str, Any]] = []
     selected_ids = set()
     futures = []
+    manifest_path = cache_root / f"validated_manifest_n{target_n}_seed{args.seed}.json"
+    by_id = {c["task_id"]: c for c in candidates}
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        # Interleave Python / TypeScript / JavaScript selection so multi-language tasks run right away
+        if manifest_path.exists():
+            saved_ids = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if len(saved_ids) == target_n and all(
+                tid in by_id and (cache_root / tid / ".oracle_ok_v1").exists() and (cache_root / tid / ".env_built_v1").exists()
+                for tid in saved_ids
+            ):
+                print(f"[DeepSWE] Reusing cached Dual-Oracle manifest ({len(saved_ids)} tasks) for exact apples-to-apples run!", flush=True)
+                for idx, tid in enumerate(saved_ids):
+                    t = by_id[tid]
+                    selected.append(t)
+                    selected_ids.add(tid)
+                    futures.append(pool.submit(_run, (idx, t)))
+
+        # Interleave Python / TypeScript / JavaScript selection if manifest wasn't already complete
         iterators = {lang: iter(by_lang[lang]) for lang, _ in quotas}
         rem_quota = {lang: q for lang, q in quotas}
+        for s in selected:
+            rem_quota[s["language"]] = max(0, rem_quota.get(s["language"], 0) - 1)
         while len(selected) < target_n and sum(rem_quota.values()) > 0:
             progressed = False
             for lang, _ in quotas:

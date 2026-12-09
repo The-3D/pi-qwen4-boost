@@ -6,16 +6,17 @@ General reasoning and multi-file software-engineering accuracy package for [`@ea
 
 ---
 
-## Benchmark Results (`Qwen4-35B-A3B-NVFP4` on `pi` v1.8.0)
+## Benchmark Results (`Qwen4-35B-A3B` on `pi` v1.8.0)
 
-### 1. Public Industry Benchmarks vs. Official Published `35B-A3B` Reference Numbers
+### 1. Public Industry Benchmarks vs. Official Published Reference Numbers
 
-Evaluated on official HuggingFace splits (`princeton-nlp/SWE-bench_Verified` and `livecodebench/code_generation_lite` `test6.jsonl` / `v6`) using deterministic fixed-seed (`seed=42`) stratified sampling matching exact official difficulty proportions, running 4-bit `Qwen4-35B-A3B-NVFP4` locally on Basalt (`--thinking high`) with `pi + pi-qwen4-boost (v0.2)`:
+Evaluated on official public datasets (`datacurve-ai/deep-swe` v1.1, `princeton-nlp/SWE-bench_Verified`, and `livecodebench/code_generation_lite` `test6.jsonl` / `v6`) using deterministic fixed-seed stratified sampling, running local `Qwen4-35B-A3B` (`MXFP8` / `NVFP4`) on Basalt (`--thinking high`) with `pi + pi-qwen4-boost`:
 
-| Public Benchmark | `Qwen4-35B-A3B` Single-Pass / Official Chart | `Qwen3.5-35B-A3B` Official Ref | `Qwen3.6-35B-A3B` Official Ref | **`Qwen4-35B-A3B-NVFP4` + `pi-qwen4-boost (v0.2)`** |
-|---|---:|---:|---:|---:|
-| **SWE-bench Verified** ([`benchmarks/SWEBENCH_RESULTS.md`](./benchmarks/SWEBENCH_RESULTS.md)) | — *(61.8% DeepSWE v1.1)* | 70.0% | 73.4% | **85.0% (17/20)** |
-| **LiveCodeBench v6** ([`benchmarks/LIVECODEBENCH_RESULTS.md`](./benchmarks/LIVECODEBENCH_RESULTS.md)) | 70.9% *(124/175 BF16)* | 74.6% | 80.4% | **85.0% (34/40)** *(Easy 100%, Med 91.7%, Hard 72.2%)* |
+| Public Benchmark | `Qwen4-35B-A3B` BF16 Official Ref | `Qwen3.5-35B-A3B` Official Ref | `Qwen3.6-35B-A3B` Official Ref | Claude Opus 4.8 Ref | **`Qwen4-35B-A3B` + `pi-qwen4-boost`** |
+|---|---:|---:|---:|---:|---:|
+| **DeepSWE v1.1** ([`benchmarks/DEEPSWE_RESULTS.md`](./benchmarks/DEEPSWE_RESULTS.md)) | 61.8% | — | — | 59.0% | **58.3% (7/12, MXFP8 + v0.3)** *(95.2% F2P, 100.00% P2P; up from 50.0% on NVFP4 + v0.2)* |
+| **SWE-bench Verified** ([`benchmarks/SWEBENCH_RESULTS.md`](./benchmarks/SWEBENCH_RESULTS.md)) | — | 70.0% | 73.4% | 88.6% | **85.0% (17/20, NVFP4 + v0.2)** |
+| **LiveCodeBench v6** ([`benchmarks/LIVECODEBENCH_RESULTS.md`](./benchmarks/LIVECODEBENCH_RESULTS.md)) | 70.9% *(124/175)* | 74.6% | 80.4% | ~71.2% *(v5)* | **85.0% (34/40, NVFP4 + v0.2)** *(Easy 100%, Med 91.7%, Hard 72.2%)* |
 
 ### 2. Head-to-Head Controlled Ablation: Stock `pi` vs. `pi + pi-qwen4-boost`
 
@@ -51,9 +52,9 @@ Models with `~3B` active parameters per token have strong reasoning priors and f
    - **Fix:** `verify_probe` executes self-contained `python`, `node` (with native TypeScript `.mts` and relative `./src/...` workspace imports!), or `bash` probes against the workspace root and unconditionally cleans up its ephemeral script file.
 4. **Anchoring Bias vs. Uncalibrated Red-Team Hallucinations (`adversarial_check` Tool)**
    - Single-sample variance causes anchoring on plausible errors (such as assuming `1/2` symmetry without a constraint-preserving involution, or using shallow `dict(ctx)` instead of `deepcopy`), while naive red-team prompts (*"assume a fatal flaw"*) invent speculative nits that break working code.
-   - **Fix:** `adversarial_check` fires parallel requests via `ctx.modelRegistry.streamSimple`:
-     1. **Unanchored Blind Solver** (solves from scratch without seeing the candidate answer), and
-     2. **Grounded Defect & Aliasing Verifier** (automatically attaches actual modified + sibling workspace files from disk in `code_review` mode),
+   - **Fix:** `adversarial_check` captures the authoritative raw user prompt on `before_agent_start` (so agent paraphrases cannot drop edge-case clauses) and fires parallel requests via `ctx.modelRegistry.streamSimple`:
+     1. **Unanchored Blind Solver / Requirement Checklist** (solves or extracts every clause from scratch without seeing the candidate patch), and
+     2. **Git-Hunk-Aware Grounded Verifier** (attaches file header imports/types plus `±40`-line numbered windows around every `git diff` hunk at any depth in modified files, alongside `git status --porcelain` discovery and unified diffs),
      gated by a conditional **Specification Arbitrator** (`CONFIRMED_DEFECT` vs `FALSE_ALARM_IGNORE`) that blocks false alarms before they can cause regressions.
 5. **Unverified Final Edits (`agent_before_settle` Guard + `qwen4-general` Skill)**
    - Tracks code modifications (`edit` / `write`) per run and triggers a one-shot verification reminder before final settlement if source files were modified without a subsequent passing `verify_probe` or test command.
@@ -147,6 +148,7 @@ npm run typecheck
 npm test
 
 # With an OpenAI-compatible Qwen server running on 127.0.0.1:18125:
+python3 benchmarks/run_deepswe.py --sample-size 12 --seed 0 --port 18125 --thinking high
 python3 benchmarks/run_frontier_benchmark.py --port 18125 --thinking high
 python3 benchmarks/run_benchmark.py --port 18125 --thinking high
 ```
