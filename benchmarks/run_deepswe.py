@@ -48,6 +48,7 @@ from typing import Any, Dict, List, Optional, Tuple
 BENCH_DIR = pathlib.Path(__file__).resolve().parent
 PKG_ROOT = BENCH_DIR.parent
 PI_BIN = PKG_ROOT / "node_modules" / ".bin" / "pi"
+QWEN_CODE_BIN = pathlib.Path(os.environ.get("QWEN_CODE_BIN", "/home/emilio/.local/bin/qwen"))
 
 DEEP_SWE_REPO = BENCH_DIR / ".deep_swe_repo" / "tasks"
 DEFAULT_CACHE_ROOT = pathlib.Path(os.environ.get("DEEPSWE_CACHE_ROOT", str(BENCH_DIR / ".deepswe_cache")))
@@ -519,21 +520,34 @@ def run_single_deepswe_task(
     port: int,
     thinking: str,
     timeout_sec: int,
+    harness: str = "pi-boost",
 ) -> Dict[str, Any]:
     tid = task["task_id"]
     lang = task["language"]
     probe_rt = "python" if lang == "python" else "node"
+    enable_boost = harness == "pi-boost"
 
-    prompt = (
-        f"You are completing a software engineering task in a `{lang}` repository checked out at the current working directory.\n\n"
-        f"### Task Specification\n\n"
-        f"{task['instruction']}\n\n"
-        f"### Workflow Guidelines\n"
-        f"1. Inspect the codebase architecture, types, and existing tests carefully (using `code_slice`, `grep`/`find`/`read`).\n"
-        f"2. Implement a complete, production-grade solution matching every behavioral requirement and edge case in the specification.\n"
-        f"3. Run the repository's existing test suite via `bash` AND write targeted behavioral probes via `verify_probe` (`runtime='{probe_rt}'`) covering all newly added behaviors and error paths.\n"
-        f"4. Run `adversarial_check(mode='code_review')` before finishing, and ensure no untracked scratch/temp files or unintended lockfile edits remain in `git status`."
-    )
+    if harness == "pi-boost":
+        prompt = (
+            f"You are completing a software engineering task in a `{lang}` repository checked out at the current working directory.\n\n"
+            f"### Task Specification\n\n"
+            f"{task['instruction']}\n\n"
+            f"### Workflow Guidelines\n"
+            f"1. Inspect the codebase architecture, types, and existing tests carefully (using `code_slice`, `grep`/`find`/`read`).\n"
+            f"2. Implement a complete, production-grade solution matching every behavioral requirement and edge case in the specification.\n"
+            f"3. Run the repository's existing test suite via `bash` AND write targeted behavioral probes via `verify_probe` (`runtime='{probe_rt}'`) covering BOTH happy paths AND negative/rejection/conflict cases (invalid/malformed inputs, exact exception/status types, explicit-vs-implicit override or field/route collision precedence, opt-out/disabled flags `false`/`None`, and empty/null/falsy boundaries).\n"
+            f"4. Run `adversarial_check(mode='code_review')` before finishing, and ensure no untracked scratch/temp files or unintended lockfile edits remain in `git status`."
+        )
+    else:
+        prompt = (
+            f"You are completing a software engineering task in a `{lang}` repository checked out at the current working directory.\n\n"
+            f"### Task Specification\n\n"
+            f"{task['instruction']}\n\n"
+            f"### Workflow Guidelines\n"
+            f"1. Inspect the codebase architecture, types, and existing tests carefully.\n"
+            f"2. Implement a complete, production-grade solution matching every behavioral requirement and edge case in the specification.\n"
+            f"3. Run the repository's existing test suite and verify all newly added behaviors and error paths, ensuring no untracked scratch/temp files or unintended lockfile edits remain in `git status`."
+        )
 
     with tempfile.TemporaryDirectory(prefix=f"dswe_ws_{tid[:20]}_") as ws_tmp, tempfile.TemporaryDirectory(
         prefix="dswe_ag_"
@@ -541,52 +555,109 @@ def run_single_deepswe_task(
         ws_dir = pathlib.Path(ws_tmp) / "app"
         copy_app_workspace(task_cache_dir / "app", ws_dir)
         ag_dir = pathlib.Path(ag_tmp)
+        env = build_task_env_vars(task_cache_dir, shared_tools, ws_dir, lang)
 
-        models_cfg = {
-            "providers": {
-                "basalt": {
-                    "baseUrl": f"http://127.0.0.1:{port}/v1",
-                    "api": "openai-completions",
-                    "apiKey": "local",
-                    "models": [
-                        {
-                            "id": "qwen4-35b",
-                            "name": "Qwen4-35B-A3B-NVFP4",
-                            "reasoning": True,
-                            "input": ["text"],
-                            "contextWindow": 196608,
-                            "maxTokens": 16384,
-                            "compat": {
-                                "supportsDeveloperRole": False,
-                                "maxTokensField": "max_tokens",
-                                "thinkingFormat": "openai",
-                                "supportsReasoningEffort": True,
-                            },
-                        }
-                    ],
+        if harness == "qwen-code":
+            qwen_settings = {
+                "providers": {
+                    "basalt": {
+                        "baseUrl": f"http://127.0.0.1:{port}/v1",
+                        "apiKey": "local",
+                        "type": "openai-compatible",
+                        "protocol": "openai",
+                        "authType": "bearer",
+                        "displayName": "Basalt",
+                        "model": "qwen4-35b",
+                        "models": [
+                            {
+                                "model": "qwen4-35b",
+                                "displayName": "Qwen4-35B-A3B-MXFP8",
+                                "contextWindow": 196608,
+                                "maxOutputTokens": 32768,
+                                "capabilities": {
+                                    "vision": False,
+                                    "thinking": {
+                                        "modes": ["enabled"],
+                                        "requiresBudgetForEnabled": False,
+                                        "supportsEffort": True,
+                                        "supportedEffortLevels": ["low", "medium", "high", "xhigh"],
+                                    },
+                                },
+                            }
+                        ],
+                    }
+                },
+                "security": {"auth": {"selectedType": "openai"}},
+                "model": {"name": "basalt/qwen4-35b"},
+                "permissions": {"trustDirectories": ["/tmp", str(ws_dir)]},
+            }
+            (ag_dir / "settings.json").write_text(json.dumps(qwen_settings, indent=2), encoding="utf-8")
+            cmd = [
+                str(QWEN_CODE_BIN),
+                "--config-dir",
+                str(ag_dir),
+                "-w",
+                str(ws_dir),
+                "-m",
+                "basalt/qwen4-35b",
+                "--reasoning-effort",
+                thinking,
+                "--max-output-tokens",
+                "32768",
+                "--dangerously-skip-permissions",
+                "--no-session-persistence",
+                "-o",
+                "stream-json",
+                "-p",
+                prompt,
+            ]
+        else:
+            models_cfg = {
+                "providers": {
+                    "basalt": {
+                        "baseUrl": f"http://127.0.0.1:{port}/v1",
+                        "api": "openai-completions",
+                        "apiKey": "local",
+                        "models": [
+                            {
+                                "id": "qwen4-35b",
+                                "name": "Qwen4-35B-A3B-MXFP8",
+                                "reasoning": True,
+                                "input": ["text"],
+                                "contextWindow": 196608,
+                                "maxTokens": 16384,
+                                "compat": {
+                                    "supportsDeveloperRole": False,
+                                    "maxTokensField": "max_tokens",
+                                    "thinkingFormat": "openai",
+                                    "supportsReasoningEffort": True,
+                                },
+                            }
+                        ],
+                    }
                 }
             }
-        }
-        (ag_dir / "models.json").write_text(json.dumps(models_cfg, indent=2), encoding="utf-8")
-        (ag_dir / "settings.json").write_text(json.dumps({"packages": [str(PKG_ROOT)]}, indent=2), encoding="utf-8")
+            (ag_dir / "models.json").write_text(json.dumps(models_cfg, indent=2), encoding="utf-8")
+            settings_cfg: Dict[str, Any] = {"packages": [str(PKG_ROOT)]} if enable_boost else {}
+            (ag_dir / "settings.json").write_text(json.dumps(settings_cfg, indent=2), encoding="utf-8")
 
-        env = build_task_env_vars(task_cache_dir, shared_tools, ws_dir, lang)
-        cmd = [
-            str(PI_BIN),
-            "--agent-dir",
-            str(ag_dir),
-            "--no-session",
-            "--provider",
-            "basalt",
-            "--model",
-            "qwen4-35b",
-            "--thinking",
-            thinking,
-            "--mode",
-            "json",
-            "-p",
-            prompt,
-        ]
+            cmd = [
+                str(PI_BIN),
+                "--agent-dir",
+                str(ag_dir),
+                "--no-session",
+                "--provider",
+                "basalt",
+                "--model",
+                "qwen4-35b",
+                "--thinking",
+                thinking,
+                "--mode",
+                "json",
+            ]
+            if not enable_boost:
+                cmd.extend(["--no-extensions", "--no-skills"])
+            cmd.extend(["-p", prompt])
 
         t0 = time.monotonic()
         timed_out = False
@@ -612,10 +683,20 @@ def run_single_deepswe_task(
                 ev = json.loads(ln)
             except Exception:
                 continue
-            if ev.get("type") == "tool_execution_start":
+            etype = ev.get("type")
+            if etype == "tool_execution_start":
                 tool_calls.append(str(ev.get("toolName", "")))
-            elif ev.get("type") == "turn_end":
+            elif etype == "turn_end":
                 turns += 1
+            elif etype == "assistant":
+                msg = ev.get("message") or {}
+                if msg.get("stop_reason") in ("tool_use", "end_turn", "max_tokens"):
+                    turns += 1
+                for blk in msg.get("content") or []:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                        tool_calls.append(str(blk.get("name", "")))
+            elif etype == "result" and ev.get("num_turns"):
+                turns = max(turns, int(ev.get("num_turns") or 0))
 
         # Official DeepSWE collect rule: git add any new source files (excluding node_modules/artifacts) OR git diff against base_commit?
         # Wait: let's check how DeepSWE's collect command works when the agent creates NEW files without committing!
@@ -674,35 +755,58 @@ def run_single_deepswe_task(
     }
 
 
-def write_deepswe_markdown(records: List[Dict[str, Any]], out_md: pathlib.Path, model_label: str = "Qwen4-35B-A3B-MXFP8") -> None:
+def write_deepswe_markdown(
+    records: List[Dict[str, Any]],
+    out_md: pathlib.Path,
+    model_label: str = "Qwen4-35B-A3B-MXFP8",
+    harness: str = "pi-boost",
+) -> None:
     n = len(records)
     resolved = sum(1 for r in records if r["resolved"])
     pct = 100.0 * resolved / n if n else 0.0
     tot_f2p_p = sum(int(r.get("f2p_passed", 0)) for r in records)
     tot_f2p_t = sum(int(r.get("f2p_total", 0)) for r in records)
     f2p_pct = (100.0 * tot_f2p_p / tot_f2p_t) if tot_f2p_t else 0.0
+    tot_p2p_p = sum(int(r.get("p2p_passed", 0)) for r in records)
+    tot_p2p_t = sum(int(r.get("p2p_total", 0)) for r in records)
+    p2p_pct = (100.0 * tot_p2p_p / tot_p2p_t) if tot_p2p_t else 0.0
+
+    if harness == "pi-boost":
+        harness_tag = "`pi-qwen4-boost (v0.4)`"
+        harness_desc = "`@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v0.4.0"
+        notes_desc = f"Negative-path breaker + probe coverage + settlement gate ({f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
+    elif harness == "qwen-code":
+        harness_tag = "`Qwen Code (v1.0.0-preview.2)`"
+        harness_desc = "`@qwen-code/qwen-code` (`qwen` CLI v1.0.0-preview.2, `--reasoning-effort high`, `--max-output-tokens 32768`)"
+        notes_desc = f"Official Qwen Code CLI harness ({f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
+    else:
+        harness_tag = "Stock `pi` (no boost)"
+        harness_desc = "`@earendil-works/pi-coding-agent` v1.8.0 (`--no-extensions --no-skills`)"
+        notes_desc = f"Stock `pi` baseline without `pi-qwen4-boost` ({f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
 
     lines = [
-        f"# DeepSWE v1.1 Evaluation — `{model_label} + pi-qwen4-boost (v0.3)` vs Official Leaderboard Reference Numbers",
+        f"# DeepSWE v1.1 Evaluation — `{model_label}` + {harness_tag} vs Official Leaderboard Reference Numbers",
         "",
         f"- **Dataset:** Official `datacurve-ai/deep-swe` v1.1 (contamination-free benchmark; stratified `seed=0` dual-oracle-validated sample of `N={n}` across Python, TypeScript, and JavaScript)",
         f"- **Model:** `{model_label}` (Basalt v0.7.2 `--gpu 0,1 --gpu-mode peer`, `--thinking high`)",
-        "- **Harness:** `@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v0.3.0",
-        f"- **Aggregate Sub-Test Pass Rate:** `{tot_f2p_p}/{tot_f2p_t}` (`{f2p_pct:.1f}%`) fail-to-pass behavioral assertions",
+        f"- **Harness:** {harness_desc}",
+        f"- **Aggregate Sub-Test Pass Rate:** `{tot_f2p_p}/{tot_f2p_t}` (`{f2p_pct:.1f}%`) fail-to-pass behavioral assertions; `{tot_p2p_p}/{tot_p2p_t}` (`{p2p_pct:.2f}%`) pass-to-pass regression assertions",
         "",
         "## Comparison Against Published DeepSWE v1.1 Leaderboard Scores",
         "",
         "| Model / Harness | DeepSWE v1.1 (% Resolved) | Notes |",
         "|---|---:|---|",
-        "| Qwen4-35B-A3B-NVFP4 + `pi-qwen4-boost (v0.2)` | 50.0% (6/12) | Prior v0.2 run (260-line snapshot cap + 600s timeout; 96.8% F2P sub-tests) |",
+        "| Qwen4-35B-A3B-MXFP8 + Stock `pi` (no boost) | 41.7% (5/12) | Stock `pi` baseline (85.9% F2P, 1 broken P2P test) |",
+        "| Qwen4-35B-A3B-NVFP4 + `pi-qwen4-boost (v0.2)` | 50.0% (6/12) | Prior v0.2 run (260-line snapshot cap + 600s timeout; 96.8% F2P) |",
         "| Claude Opus 4.7 (Max Effort, `mini-swe-agent`) | 54.0% | Official DeepSWE leaderboard reference |",
         "| GPT-5.4 (XHigh Effort, `mini-swe-agent`) | 56.0% | Official DeepSWE leaderboard reference |",
+        "| Qwen4-35B-A3B-MXFP8 + `pi-qwen4-boost (v0.3)` | 58.3% (7/12) | `pi-qwen4-boost` v0.3.0 (95.2% F2P, 100.00% P2P) |",
         "| Qwen3.8-Flash-Next (Official Reference) | 58.7% | Published open-weights reference |",
         "| Claude Opus 4.8 (`mini-swe-agent`) | 59.0% | Published DeepSWE v1.1 reference |",
         "| Qwen4-35B-A3B (Official Model Card Reference) | 61.8% | Official Qwen4-35B-A3B BF16 DeepSWE v1.1 baseline |",
         "| GPT-5.5 (XHigh Effort, `mini-swe-agent`) | 70.0% | Frontier proprietary reference |",
         "| Claude Opus 5 / 5.1 (Max Effort, `mini-swe-agent`) | 73.6% | Frontier proprietary reference |",
-        f"| **{model_label} + `pi-qwen4-boost (v0.3)`** | **{pct:.1f}% ({resolved}/{n})** | **Hunk-aware snapshots + authoritative spec grounding ({f2p_pct:.1f}% F2P)** |",
+        f"| **{model_label} + {harness_tag}** | **{pct:.1f}% ({resolved}/{n})** | **{notes_desc}** |",
         "",
         "## Per-Task Results",
         "",
@@ -727,6 +831,13 @@ def main() -> None:
     ap.add_argument("--thinking", default="high")
     ap.add_argument("--timeout", type=int, default=1200)
     ap.add_argument("--model-label", default="Qwen4-35B-A3B-MXFP8")
+    ap.add_argument(
+        "--harness",
+        choices=["pi-boost", "pi-stock", "qwen-code"],
+        default="pi-boost",
+        help="Agent harness to evaluate (`pi-boost`, `pi-stock`, or `qwen-code`)",
+    )
+    ap.add_argument("--no-boost", action="store_true", help="Alias for --harness pi-stock")
     ap.add_argument("--cache-root", default=str(DEFAULT_CACHE_ROOT))
     ap.add_argument("--prepare-only", action="store_true")
     ap.add_argument("--out-json", default=str(BENCH_DIR / "deepswe_results.json"))
@@ -760,6 +871,8 @@ def main() -> None:
     lock = threading.Lock()
     records: List[Dict[str, Any]] = []
 
+    effective_harness = "pi-stock" if args.no_boost else args.harness
+
     def _run(idx_task: Tuple[int, Dict[str, Any]]) -> Dict[str, Any]:
         idx, task = idx_task
         tid = task["task_id"]
@@ -771,6 +884,7 @@ def main() -> None:
             port=args.port,
             thinking=args.thinking,
             timeout_sec=args.timeout,
+            harness=effective_harness,
         )
         rec["order_idx"] = idx
         with lock:
@@ -778,7 +892,7 @@ def main() -> None:
             ordered = sorted(records, key=lambda x: x["order_idx"])
             res_cnt = sum(1 for x in ordered if x["resolved"])
             out_json.write_text(json.dumps({"records": ordered}, indent=2), encoding="utf-8")
-            write_deepswe_markdown(ordered, out_md, model_label=args.model_label)
+            write_deepswe_markdown(ordered, out_md, model_label=args.model_label, harness=effective_harness)
             st = "RESOLVED" if rec["resolved"] else f"UNRESOLVED ({rec['reason']})"
             print(
                 f"[DEEPSWE DONE {len(ordered)}/{args.sample_size}] {tid} -> {st} ({rec['elapsed_sec']}s, {rec['turns']} turns) | "

@@ -23,13 +23,17 @@ In multi-file repositories:
 - Use `code_slice` to inspect target functions/methods alongside enclosing class state and cross-workspace upstream call sites.
 - Never change a helper's return shape or exception behavior without checking how callers in other files handle its return value or thrown errors.
 
-## 3. Probe With Zero Repo Residue (`verify_probe`)
+## 3. Probe Negative, Rejection & Conflict Paths (`verify_probe`)
 
 - Use `verify_probe` (`python` or `node` — which natively executes TypeScript `.ts` syntax and relative `./src/...` imports from the workspace root and auto-deletes its temporary runner file!) instead of creating untracked scratch test files inside the repository.
-- Test happy paths, boundary cases, nested mutation/aliasing isolation, and small-`N` brute-force oracles.
+- **Never stop at happy-path examples.** Every code-verification probe MUST exercise adversarial & negative cases alongside positive cases:
+  1. **Invalid / malformed / corrupt inputs**: verify exact expected exception classes, status codes, or error results (`try/except`, `pytest.raises`, `assert.throws`, `.rejects`).
+  2. **Precedence, override & collision rules**: verify what happens when explicit user definitions, custom handlers/routes, existing fields/keys, or subclass overrides collide with implicit/default/flattened/derived behavior.
+  3. **Opt-out / disabled flags**: explicitly test options set to `false`/`False`/`None`/`undefined` to verify disabled metadata/fields/headers do not leak.
+  4. **Degenerate & mutation boundaries**: empty inputs (`""`, `[]`, `{}`), `null`/`None`/`undefined`, falsy `0`/`False`, multi-chunk stream splits mid-token, and deep-copy/mutation isolation.
 
 ## 4. Grounded Cross-Verification (`adversarial_check`)
 
 - **Pure reasoning (when direct brute-force execution is unavailable)**: Call `adversarial_check(mode="reasoning")` to compare your answer against an unanchored blind derivation and grounded proof check.
-- **Multi-file code changes**: After your edits pass `verify_probe` / existing tests, call `adversarial_check(mode="code_review")`—it automatically reads your modified files from disk and runs a Specification Arbitrator so only genuine reproducible bugs (`CONFIRMED_DEFECT`) are flagged while speculative edits (`FALSE_ALARM_IGNORE`) are rejected.
-- If you edit any file afterward, run one final `verify_probe` or test command to confirm clean passage.
+- **Multi-file code changes**: After your edits pass negative + positive `verify_probe` checks and existing tests, call `adversarial_check(mode="code_review")`—it automatically reads your modified files/hunks from disk and runs parallel **Positive Completeness** and **Negative-Path & Precedence-Conflict Breaker** verifiers gated by a **Specification Arbitrator** (`CONFIRMED_DEFECT` vs `FALSE_ALARM_IGNORE`).
+- Whenever `CONFIRMED_DEFECT` returns a `NEGATIVE_PROBE_CASE`, reproduce and verify it via `verify_probe` alongside existing tests before concluding.

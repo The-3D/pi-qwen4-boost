@@ -1,5 +1,5 @@
 /**
- * pi-qwen4-boost (v0.3)
+ * pi-qwen4-boost (v0.4)
  *
  * General reasoning & software-engineering accuracy booster for Qwen4-35B-A3B
  * and compact-active MoE reasoning models in @earendil-works/pi-coding-agent.
@@ -11,13 +11,15 @@
  * 2. `code_slice`: language-agnostic function/method/class slicer with enclosing
  *    class state and cross-workspace caller windows.
  * 3. `verify_probe`: zero-residue ephemeral verification runner (`python`, `node`
- *    with native TypeScript `.mts` + relative workspace imports, and `bash`).
- * 4. `adversarial_check`: grounded 2-stage parallel verification (`Blind Solver` +
- *    `Grounded Defect/Aliasing Verifier` with hunk-aware workspace diff/window
- *    attachment, authoritative user-request spec grounding from `before_agent_start`,
- *    and conditional `Specification Arbitrator` that blocks false-positive regressions).
- * 5. Post-Edit Verification Guard (`agent_before_settle`): ensures modified source
- *    files receive at least one passing verification check before final settlement.
+ *    with native TypeScript `.mts` + relative workspace imports, and `bash`) with
+ *    automatic negative-test / rejection-path coverage detection.
+ * 4. `adversarial_check`: grounded parallel verification (`Positive Completeness` +
+ *    dedicated `Negative-Path & Precedence-Conflict Breaker` in `code_review` mode,
+ *    or `Blind Solver` + `Proof Verifier` in `reasoning` mode) with hunk-aware
+ *    workspace snapshots, authoritative user-prompt spec grounding, and conditional
+ *    `Specification Arbitrator` (`CONFIRMED_DEFECT` vs `FALSE_ALARM_IGNORE`).
+ * 5. Negative-Path & Post-Edit Settlement Gate (`agent_before_settle`): prevents
+ *    happy-path-only early exits on modified source files.
  */
 
 import { execFileSync } from "node:child_process";
@@ -36,11 +38,18 @@ interface BoostRuntimeConfig {
 	forceAllModels: boolean;
 }
 
-interface PerRunVerificationState {
+export interface PerRunVerificationState {
 	dirtyCodeFiles: Set<string>;
 	verifiedSinceLastEdit: boolean;
+	negativeProbeVerified: boolean;
+	adversarialCheckCount: number;
 	settleGuardCount: number;
 	activeUserPrompt: string;
+}
+
+export interface ProbeNegativeCoverage {
+	hasNegativeCoverage: boolean;
+	signals: string[];
 }
 
 const LOCK_OR_GENERATED_FILE_RE =
@@ -57,7 +66,7 @@ const TARGET_MODEL_HINT_RE =
 
 const CORE_REASONING_GUIDELINES = [
 	"Before committing to a formula, deduction, or patch, pin exact input domains, ordering/tie-break rules, type/sign/rounding semantics, deep-vs-shallow mutation isolation, and degenerate boundary cases (0, 1, -1, empty, duplicates, extremes); never assume 1/2 symmetry without verifying an explicit constraint-preserving bijection.",
-	"When modifying source code and execution tools are active, verify behavior after your final edit using `verify_probe` (which runs Python and TypeScript/ESM imports with zero repo residue) or the project's test runner rather than leaving untracked scratch test files in the repository.",
+	"Never verify only happy paths: when modifying code, explicitly probe negative/rejection paths (invalid/malformed inputs and exact exception/error/status types), override & collision precedence (explicit user handlers/fields/routes vs implicit/default/derived behavior), opt-out/disabled flags (`false`/`None`), and boundary/chunk-split states via `verify_probe` without leaving untracked scratch files in the repository.",
 ];
 
 const CODE_SLICE_PARAMS = Type.Object({
@@ -155,6 +164,122 @@ export function isVerificationBashCommand(command: string): boolean {
 		.filter(Boolean);
 	if (segments.length === 0) return false;
 	return segments.some((seg) => !READONLY_BASH_CMD_RE.test(seg));
+}
+
+function stripProbeComments(code: string, runtime: ProbeRuntime): string {
+	if (runtime === "node") {
+		return code
+			.replace(/\/\*[\s\S]*?\*\//g, "")
+			.replace(/(^|[^:])\/\/.*$/gm, "$1");
+	}
+	return code.replace(/#.*$/gm, "");
+}
+
+export function analyzeProbeNegativeCoverage(code: string, runtime: ProbeRuntime): ProbeNegativeCoverage {
+	const stripped = stripProbeComments(code, runtime);
+	const signals: string[] = [];
+
+	const hasExceptionAssertion =
+		runtime === "python"
+			? /\bpytest\.raises\b|\bassertRaises(?:Regex)?\b|\btry\s*:[\s\S]*?\bexcept\b|\.status_code\s*(?:==|!=|in)\s*(?:\[[^\]]*)?(?:4\d\d|5\d\d)\b/.test(
+					stripped,
+				)
+			: runtime === "node"
+				? /\bassert\.(?:throws|rejects)\b|\.(?:toThrow|toThrowError|rejects)\b|\btry\s*\{[\s\S]*?\bcatch\b|\.status(?:Code)?\s*(?:===?|!==?)\s*(?:4\d\d|5\d\d)\b/.test(
+						stripped,
+					)
+				: /!\s+\S+|\$\?\s*(?:-ne|-gt|!=)\s*0/.test(stripped);
+	if (hasExceptionAssertion) {
+		signals.push("exception_or_rejection_path");
+	}
+
+	const hasErrorResultCheck =
+		/\.(?:isErr|is_err|isFailure)\b|\binstanceof\s+\w*Error\b|\bisinstance\s*\([^,]+,\s*\w*(?:Error|Exception)\b|\berror\b\s*(?:!==|!=|is\s+not)\s*(?:null|undefined|None)\b/.test(
+			stripped,
+		);
+	if (hasErrorResultCheck) {
+		signals.push("error_value_inspection");
+	}
+
+	const assertionMatches =
+		stripped.match(/\b(?:assert(?:\.\w+)?|expect|raise\s+AssertionError)\b/g) ?? [];
+	const hasMultiAssertions = assertionMatches.length >= 2;
+
+	if (
+		hasMultiAssertions &&
+		/(?:[:=]\s*(?:false|False)\b|,\s*(?:false|False)\s*[)\]}])/.test(stripped)
+	) {
+		signals.push("opt_out_or_disabled_flag");
+	}
+
+	if (
+		hasMultiAssertions &&
+		/(?:\(\s*(?:None|null|undefined|""|''|\[\s*\]|\{\s*\})\s*[,)]|,\s*(?:None|null|undefined|""|''|\[\s*\]|\{\s*\})\s*[)\]}]|(?:===?|!==?|==|!=|\bis(?:\s+not)?)\s*(?:None|null|undefined)\b|\bNumber\.isNaN\b|\bmath\.isnan\b)/.test(
+			stripped,
+		)
+	) {
+		signals.push("empty_or_nullish_boundary");
+	}
+
+	return {
+		hasNegativeCoverage: signals.length > 0,
+		signals,
+	};
+}
+
+export function evaluateSettlementGate(
+	state: Pick<
+		PerRunVerificationState,
+		| "dirtyCodeFiles"
+		| "verifiedSinceLastEdit"
+		| "negativeProbeVerified"
+		| "adversarialCheckCount"
+		| "settleGuardCount"
+	>,
+): { shouldBlock: boolean; missingReasons: string[]; promptMessage: string } {
+	if (state.dirtyCodeFiles.size === 0 || state.settleGuardCount >= 1) {
+		return { shouldBlock: false, missingReasons: [], promptMessage: "" };
+	}
+
+	const missingReasons: string[] = [];
+	if (!state.verifiedSinceLastEdit) {
+		missingReasons.push("unverified_latest_edit");
+	}
+	if (!state.negativeProbeVerified) {
+		missingReasons.push("missing_negative_probe");
+	}
+	if (state.adversarialCheckCount < 1) {
+		missingReasons.push("missing_adversarial_check");
+	}
+
+	if (missingReasons.length === 0) {
+		return { shouldBlock: false, missingReasons: [], promptMessage: "" };
+	}
+
+	const modifiedList = Array.from(state.dirtyCodeFiles).slice(0, 6).join(", ");
+	const requiredSteps: string[] = [];
+
+	if (!state.negativeProbeVerified || !state.verifiedSinceLastEdit) {
+		requiredSteps.push(
+			"Run `verify_probe` testing NEGATIVE, REJECTION & CONFLICT cases — not just happy paths: invalid/malformed inputs (verifying exact exception/error/status types), explicit-vs-implicit override or field/route collision precedence, opt-out/disabled flags (`false`/`None`), and empty/null/falsy/chunk-boundary inputs (plus re-run existing project tests if files changed).",
+		);
+	}
+	if (state.adversarialCheckCount < 1) {
+		requiredSteps.push(
+			"Call `adversarial_check(mode='code_review')` to run parallel positive-completeness and negative-path/conflict verification against your actual modified files on disk.",
+		);
+	}
+
+	const numbered = requiredSteps.map((s, idx) => `${idx + 1}. ${s}`).join(" ");
+	const promptMessage =
+		`[Negative-Path & Specification Gate] Modified source file(s) (${modifiedList}) currently lack complete negative-path/adversarial verification (${missingReasons.join(", ")}). ` +
+		`Before concluding: ${numbered} Fix any discovered failure and confirm clean test passage.`;
+
+	return {
+		shouldBlock: true,
+		missingReasons,
+		promptMessage,
+	};
 }
 
 function extractAssistantText(msg: AssistantMessage): string {
@@ -417,6 +542,8 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	const runState: PerRunVerificationState = {
 		dirtyCodeFiles: new Set<string>(),
 		verifiedSinceLastEdit: true,
+		negativeProbeVerified: false,
+		adversarialCheckCount: 0,
 		settleGuardCount: 0,
 		activeUserPrompt: "",
 	};
@@ -492,6 +619,8 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	pi.on("agent_start", () => {
 		runState.dirtyCodeFiles.clear();
 		runState.verifiedSinceLastEdit = true;
+		runState.negativeProbeVerified = false;
+		runState.adversarialCheckCount = 0;
 		runState.settleGuardCount = 0;
 	});
 
@@ -508,9 +637,22 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		}
 
 		if (event.toolName === "verify_probe" && !event.isError) {
-			const details = event.details as { exitCode?: number | null } | undefined;
+			const details = event.details as
+				| { exitCode?: number | null; hasNegativeCoverage?: boolean }
+				| undefined;
 			if (details?.exitCode === 0) {
 				runState.verifiedSinceLastEdit = true;
+				if (details.hasNegativeCoverage) {
+					runState.negativeProbeVerified = true;
+				}
+			}
+			return;
+		}
+
+		if (event.toolName === "adversarial_check" && !event.isError) {
+			const details = event.details as { mode?: string } | undefined;
+			if (details?.mode === "code_review" || runState.dirtyCodeFiles.size > 0) {
+				runState.adversarialCheckCount += 1;
 			}
 			return;
 		}
@@ -526,11 +668,11 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	pi.on("agent_before_settle", (event) => {
 		if (!isBoostEnabled() || !config.verifyGuard) return;
 		if (event.outcome !== "completed" || event.continue || !event.context.canContinue) return;
-		if (runState.dirtyCodeFiles.size === 0 || runState.verifiedSinceLastEdit) return;
-		if (runState.settleGuardCount >= 1) return;
+
+		const gate = evaluateSettlementGate(runState);
+		if (!gate.shouldBlock) return;
 
 		runState.settleGuardCount += 1;
-		const modifiedList = Array.from(runState.dirtyCodeFiles).slice(0, 6).join(", ");
 		return {
 			continue: true,
 			entries: [
@@ -538,9 +680,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					type: "custom_message",
 					customType: "qwen4-boost-verify-guard",
 					display: false,
-					content:
-						`[Verification Check] Modified code file(s) (${modifiedList}) have not been verified since your latest edit. ` +
-						`Run \`verify_probe\` (covering normal, boundary, type-quirk, and deep-mutation cases) or run the project's test suite via \`bash\`, and fix any failures before concluding.`,
+					content: gate.promptMessage,
 				},
 			],
 		};
@@ -599,6 +739,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			"Run an auto-cleaned Python, TypeScript/Node, or Bash verification script or brute-force oracle with zero repo residue",
 		promptGuidelines: [
 			"Prefer `verify_probe` (`python` or `node`, which natively runs TypeScript and `./src/...` imports) over writing scratch test files into the repo whenever testing hypotheses, brute-force small-N oracles, deep-copy/mutation isolation, or edge cases.",
+			"When verifying code changes with `verify_probe`, ALWAYS include negative & adversarial assertions alongside happy paths: invalid/malformed inputs (`try/except` or `assert.throws` checking exact error types), opt-out/disabled options (`false`/`None`), explicit-vs-implicit override/collision precedence, and empty/null/falsy/boundary inputs.",
 		],
 		annotations: {
 			readOnlyHint: false,
@@ -607,20 +748,32 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		},
 		parameters: VERIFY_PROBE_PARAMS,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const runtime = params.runtime as ProbeRuntime;
+			const cov = analyzeProbeNegativeCoverage(params.code, runtime);
 			const res = await runEphemeralProbe({
-				runtime: params.runtime as ProbeRuntime,
+				runtime,
 				code: params.code,
 				cwd: ctx.cwd,
 				timeoutMs: params.timeoutMs,
 				signal,
 			});
+
+			let outputText = res.formatted;
+			if (res.exitCode === 0 && runState.dirtyCodeFiles.size > 0 && !cov.hasNegativeCoverage) {
+				outputText +=
+					"\n\n[Happy-Path-Only Probe Notice] This probe passed (`exitCode=0`) but only exercised positive assertions — no negative/rejection, opt-out flag (`false`/`None`), or empty/null boundary checks were detected. " +
+					"Make sure to also probe invalid/malformed inputs (expected exceptions/error codes), explicit-vs-implicit override/collision precedence, disabled options, and degenerate boundaries.";
+			}
+
 			return {
-				content: [{ type: "text", text: res.formatted }],
+				content: [{ type: "text", text: outputText }],
 				details: {
 					runtime: params.runtime,
 					exitCode: res.exitCode,
 					timedOut: res.timedOut,
 					durationMs: res.durationMs,
+					hasNegativeCoverage: cov.hasNegativeCoverage,
+					negativeSignals: cov.signals,
 				},
 			};
 		},
@@ -743,46 +896,71 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 
 			const authoritativeSpec = buildAuthoritativeSpecification(params.problem, runState.activeUserPrompt);
 
-			const blindSystem =
-				autoMode === "code_review"
-					? "You are an independent principal engineer deriving a complete requirement checklist and sharp edge-case invariants directly from the Authoritative Specification WITHOUT seeing the candidate implementation. Enumerate every distinct behavioral requirement, option/flag, return shape, error condition, deep-copy isolation rule, and type/boundary invariant required by the specification so nothing can be silently omitted. End with `KEY_INVARIANTS_READY`."
-					: "You are an independent first-principles solver. Solve the problem from scratch WITHOUT seeing any candidate answer. Verify small cases, parity/sign rules, and never assume 1/2 symmetry unless you exhibit an explicit constraint-preserving bijection that reverses the target condition. End with `INDEPENDENT_FINAL_ANSWER: <exact answer>` on its own line.";
+			let branch1Label: string;
+			let branch1System: string;
+			let branch1User: string;
+			let branch2Label: string;
+			let branch2System: string;
+			let branch2User: string;
 
-			const blindUser =
-				autoMode === "code_review"
-					? `Problem / Specification:\n${authoritativeSpec}`
-					: `Problem / Specification:\n${authoritativeSpec}${params.context?.trim() ? `\n\nSupporting Context:\n${params.context.trim()}` : ""}`;
+			if (autoMode === "code_review") {
+				branch1Label = "completeness-verifier";
+				branch1System =
+					"You are a grounded software completeness and contract verifier auditing actual workspace source files and unified diffs clause-by-clause against the Authoritative Specification.\n" +
+					"Check specifically for concrete, reproducible defects or omitted requirements in the actual code on disk:\n" +
+					"1. Omitted specification clauses: check every requirement, option/parameter combination, return field/type, formatting rule, and cross-file wiring in the Authoritative Specification against the actual code/diff.\n" +
+					"2. Shallow-vs-deep copy aliasing (`dict(x)` / `{...x}` / `slice()` leaving nested arrays/lists/dicts/Maps/Sets shared so caller or task mutations leak across runs or sibling callers).\n" +
+					"3. Cross-file caller/callee contract or export/type mismatches.\n" +
+					"STRICT ANTI-HALLUCINATION RULE: Do NOT invent speculative style nits or extra requirements not stated or implied by the specification. Only output `VERDICT: DEFECT_FOUND` if you can cite an unimplemented specification clause or construct a concrete input + line-level failure trace on the actual code.\n" +
+					"End with EITHER:\n`VERDICT: VERIFIED`\nOR:\n`VERDICT: DEFECT_FOUND`\n`WITNESS: <missing spec clause or concrete input + line-level failure trace>`";
+				branch1User =
+					`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n\n` +
+					`Candidate Solution:\n${params.candidateSolution.trim()}`;
 
-			const verifierSystem =
-				autoMode === "code_review"
-					? "You are a grounded software verifier auditing actual workspace source files and unified diffs clause-by-clause against the Authoritative Specification.\n" +
-						"Check specifically for concrete, reproducible defects or omitted requirements in the actual code on disk:\n" +
-						"1. Omitted specification clauses: check every requirement, option/parameter, return field, formatting rule, and error/exception path in the Authoritative Specification against the actual code/diff to ensure no requirement was overlooked or only partially wired.\n" +
-						"2. Shallow-vs-deep copy aliasing (`dict(x)` / `{...x}` / `slice()` leaving nested arrays/lists/dicts/Maps/Sets shared so caller or task mutations leak across runs or sibling callers).\n" +
-						"3. Language type-system traps (e.g., in Python `isinstance(True, int)` is True so `True == 1` and `True > 0` unless `bool` is excluded explicitly; falsy `0`/`''`/`False` treated as `None`; in JS/TS `URIError` / boundary `<=` vs `<`).\n" +
-						"4. Cross-file caller/callee contract mismatches or unintended regressions in existing code paths.\n" +
-						"STRICT ANTI-HALLUCINATION RULE: Do NOT invent speculative style nits or extra requirements not stated or implied by the specification. Only flag a defect if you can point to an unimplemented specification requirement or construct a concrete input + call sequence that produces the wrong result on the actual code.\n" +
-						"End with EITHER:\n`VERDICT: VERIFIED`\nOR:\n`VERDICT: DEFECT_FOUND`\n`WITNESS: <missing spec clause or concrete input + line-level failure trace>`"
-					: "You are a rigorous mathematical and logical verifier.\n" +
-						"Check the Candidate Solution step-by-step for concrete errors:\n" +
-						"1. False symmetry assumptions (e.g., dividing by 2 for `f(a) < f(b)` when `a` and `b` have asymmetric forbidden sets or when 180-degree reversal preserves `<` instead of flipping it).\n" +
-						"2. Permutation sign / parity slips, inclusion-exclusion overlap miscounts, off-by-one boundaries, or misread quantifiers.\n" +
-						"3. Hidden assumptions in game-theory/graph constructions (verify small cases explicitly).\n" +
-						"Only reject if you find a genuine mathematical/logical flaw or counterexample.\n" +
-						"End with EITHER:\n`VERDICT: VERIFIED`\nOR:\n`VERDICT: DEFECT_FOUND`\n`WITNESS: <exact flaw or counterexample>`";
+				branch2Label = "negative-path-breaker";
+				branch2System =
+					"You are an adversarial Negative-Path, Rejection & Precedence-Conflict Breaker auditing actual workspace source files and unified diffs against the Authoritative Specification.\n" +
+					"Ignore happy-path examples that already work. Hunt EXCLUSIVELY for concrete bugs in negative, rejection, override, collision, and boundary paths on the actual code on disk:\n" +
+					"1. Invalid, malformed, truncated, corrupt, or unexpected-type inputs: does the code raise/return the exact required exception, status code, or fallback, or does it silently accept invalid data / crash with the wrong error?\n" +
+					"2. Precedence, override & collision rules: when explicit user definitions, custom handlers/routes, existing fields/keys, or subclass overrides collide with implicit/default/flattened/inherited behavior, does the code enforce the exact winner/error rule required by the specification without clobbering or duplicating explicit entries?\n" +
+					"3. Opt-out / disabled flags & polarity toggles: what happens when boolean/config options are explicitly `false`/`False`/`None`/`undefined` or omitted — do extra fields/headers/metadata still leak into the output when disabled?\n" +
+					"4. Degenerate & language-trap boundaries: empty inputs (`''`, `[]`, `{}`), `null`/`None`/`undefined`, falsy `0`/`False` confused with missing values, Python `isinstance(True, int)` (`bool` subclassing `int`), multi-chunk stream splits mid-token/mid-delimiter, circular or non-standard objects, and unintended mutations/regressions on existing callers not using the new feature.\n" +
+					"STRICT ANTI-HALLUCINATION RULE: Do NOT invent requirements that contradict or go beyond the Authoritative Specification and existing codebase contracts. Only output `VERDICT: DEFECT_FOUND` if you can cite the violated specification rule/contract AND trace a concrete negative/conflict input line-by-line showing wrong behavior on the actual code.\n" +
+					"End with EITHER:\n`VERDICT: VERIFIED`\nOR:\n`VERDICT: DEFECT_FOUND`\n`NEGATIVE_WITNESS: <concrete negative/conflict input -> actual code output/error vs required output/error + file:line>`";
+				branch2User =
+					`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n\n` +
+					`Candidate Solution:\n${params.candidateSolution.trim()}`;
+			} else {
+				branch1Label = "blind-solver";
+				branch1System =
+					"You are an independent first-principles solver. Solve the problem from scratch WITHOUT seeing any candidate answer. Verify small cases, parity/sign rules, and never assume 1/2 symmetry unless you exhibit an explicit constraint-preserving bijection that reverses the target condition. End with `INDEPENDENT_FINAL_ANSWER: <exact answer>` on its own line.";
+				branch1User = `Problem / Specification:\n${authoritativeSpec}${params.context?.trim() ? `\n\nSupporting Context:\n${params.context.trim()}` : ""}`;
 
-			const verifierUser =
-				`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n\n` +
-				`Candidate Solution:\n${params.candidateSolution.trim()}`;
+				branch2Label = "grounded-verifier";
+				branch2System =
+					"You are a rigorous mathematical and logical verifier.\n" +
+					"Check the Candidate Solution step-by-step for concrete errors:\n" +
+					"1. False symmetry assumptions (e.g., dividing by 2 for `f(a) < f(b)` when `a` and `b` have asymmetric forbidden sets or when 180-degree reversal preserves `<` instead of flipping it).\n" +
+					"2. Permutation sign / parity slips, inclusion-exclusion overlap miscounts, off-by-one boundaries, or misread quantifiers.\n" +
+					"3. Hidden assumptions in game-theory/graph constructions (verify small cases explicitly).\n" +
+					"Only reject if you find a genuine mathematical/logical flaw or counterexample.\n" +
+					"End with EITHER:\n`VERDICT: VERIFIED`\nOR:\n`VERDICT: DEFECT_FOUND`\n`WITNESS: <exact flaw or counterexample>`";
+				branch2User =
+					`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n\n` +
+					`Candidate Solution:\n${params.candidateSolution.trim()}`;
+			}
 
-			const [blindRes, verifierRes] = await Promise.all([
-				runBranch("blind-solver", blindSystem, blindUser, 0.15),
-				runBranch("grounded-verifier", verifierSystem, verifierUser, 0.1),
+			const [branch1Res, branch2Res] = await Promise.all([
+				runBranch(branch1Label, branch1System, branch1User, autoMode === "code_review" ? 0.1 : 0.15),
+				runBranch(branch2Label, branch2System, branch2User, autoMode === "code_review" ? 0.15 : 0.1),
 			]);
 
-			const defectClaimed = /\bVERDICT:\s*DEFECT_FOUND\b/i.test(verifierRes.text);
+			const branch1Defect =
+				autoMode === "code_review" && /\bVERDICT:\s*DEFECT_FOUND\b/i.test(branch1Res.text);
+			const branch2Defect = /\bVERDICT:\s*DEFECT_FOUND\b/i.test(branch2Res.text);
+			const defectClaimed = branch1Defect || branch2Defect;
 			const blindAnswer =
-				autoMode === "reasoning" ? extractTaggedValue(blindRes.text, "INDEPENDENT_FINAL_ANSWER") : "";
+				autoMode === "reasoning" ? extractTaggedValue(branch1Res.text, "INDEPENDENT_FINAL_ANSWER") : "";
 			const candTrimmed = params.candidateSolution.trim();
 			const reasoningMismatch =
 				autoMode === "reasoning" &&
@@ -794,35 +972,47 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 
 			if (defectClaimed || reasoningMismatch) {
 				const arbSystem =
-					"You are an impartial Specification Arbitrator resolving a disagreement between a Candidate Solution, an Independent Derivation, and a Grounded Verifier.\n" +
+					"You are an impartial Specification Arbitrator resolving findings from parallel verification branches against the Authoritative Problem / Specification and Actual Workspace Source Files.\n" +
 					"Rules:\n" +
-					"1. Test the claimed flaw/discrepancy strictly against the original Problem / Specification (and Actual Workspace Source Files if present).\n" +
-					"2. REJECT false alarms: if changing the candidate as suggested by the verifier would violate ANY requirement in the Problem / Specification or break a cross-file caller contract, output `ARBITRATOR_DECISION: FALSE_ALARM_IGNORE`.\n" +
-					"3. CONFIRM genuine bugs/errors: if the witness or blind derivation exposes a real mathematical mistake or reproducible bug under the specification, output `ARBITRATOR_DECISION: CONFIRMED_DEFECT` followed by `REQUIRED_CORRECTION: <exact minimal fix or corrected value>`.";
+					"1. Test every claimed defect, negative-path counterexample, or discrepancy strictly against the Authoritative Problem / Specification and actual code lines on disk.\n" +
+					"2. REJECT false alarms: if the current code already handles the claimed input properly, OR if the verifier invented an extra requirement not supported by the Problem / Specification or existing codebase contracts, OR if the proposed change would break an existing requirement, output `ARBITRATOR_DECISION: FALSE_ALARM_IGNORE`.\n" +
+					"3. CONFIRM genuine bugs/omissions: if ANY claimed positive, negative-path, error-rejection, opt-out flag, override/collision precedence, or mathematical flaw is genuinely reproducible against the actual code under the specification, output:\n" +
+					"`ARBITRATOR_DECISION: CONFIRMED_DEFECT`\n" +
+					"`REQUIRED_CORRECTION: <exact minimal fix or corrected value>`\n" +
+					"`NEGATIVE_PROBE_CASE: <concrete failing negative/edge input and expected outcome/exception to verify with verify_probe>`";
 
 				const arbUser =
 					`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n\n` +
 					`Candidate Solution:\n${params.candidateSolution.trim()}\n\n` +
-					`Independent Derivation:\n${blindRes.text}\n\n` +
-					`Grounded Verifier Output:\n${verifierRes.text}`;
+					`Branch 1 (${branch1Label}) Output:\n${branch1Res.text}\n\n` +
+					`Branch 2 (${branch2Label}) Output:\n${branch2Res.text}`;
 
-				const arbEffort: ThinkingLevel | undefined = model.reasoning ? "medium" : undefined;
-				const arbRes = await runBranch("spec-arbitrator", arbSystem, arbUser, 0.0, arbEffort, 75_000);
+				const arbEffort: ThinkingLevel | undefined = model.reasoning ? "high" : undefined;
+				const arbRes = await runBranch("spec-arbitrator", arbSystem, arbUser, 0.0, arbEffort, 95_000);
 				confirmedDefect = /\bARBITRATOR_DECISION:\s*CONFIRMED_DEFECT\b/i.test(arbRes.text);
 				arbitratorSection = `\n\n--- [3] Specification Arbitrator (${confirmedDefect ? "CONFIRMED_DEFECT" : "FALSE_ALARM_IGNORE"}) ---\n${arbRes.text}`;
 			}
 
 			const banner = confirmedDefect
-				? "STATUS: CONFIRMED_DEFECT — Apply the REQUIRED_CORRECTION below (and re-verify with `verify_probe` if execution tools are active) before finalizing."
+				? "STATUS: CONFIRMED_DEFECT — Reproduce/include `NEGATIVE_PROBE_CASE` in `verify_probe`, apply `REQUIRED_CORRECTION`, and confirm both negative/conflict probes and existing tests pass before finalizing."
 				: defectClaimed || reasoningMismatch
 					? "STATUS: ARBITRATOR_DISMISSED_CRITIQUE (FALSE_ALARM_IGNORE) — Keep your verified solution; do NOT introduce speculative edits that could break existing passing requirements."
-					: "STATUS: VERIFIED_CLEAN — Independent derivation and grounded audit agree with no defects found.";
+					: "STATUS: VERIFIED_CLEAN — Parallel completeness and negative-path/proof audits agree with no defects found.";
+
+			const header1 =
+				autoMode === "code_review"
+					? `--- [1] Positive Completeness & Contract Verifier (${branch1Defect ? "DEFECT_CLAIMED" : "VERIFIED"}) ---`
+					: "--- [1] Independent First-Principles Derivation ---";
+			const header2 =
+				autoMode === "code_review"
+					? `--- [2] Negative-Path & Precedence-Conflict Breaker (${branch2Defect ? "DEFECT_CLAIMED" : "VERIFIED"}) ---`
+					: `--- [2] Grounded Verifier (${branch2Defect ? "DEFECT_CLAIMED" : "VERIFIED"}) ---`;
 
 			const report =
 				`=== Grounded Adversarial Verification (${autoMode}) ===\n\n` +
 				`${banner}\n\n` +
-				`--- [1] Independent First-Principles Derivation ---\n${blindRes.text}\n\n` +
-				`--- [2] Grounded Verifier (${defectClaimed ? "DEFECT_CLAIMED" : "VERIFIED"}) ---\n${verifierRes.text}` +
+				`${header1}\n${branch1Res.text}\n\n` +
+				`${header2}\n${branch2Res.text}` +
 				arbitratorSection;
 
 			return {
@@ -831,6 +1021,8 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					ok: true,
 					mode: autoMode,
 					attachedWorkspaceSnapshot: Boolean(diskSnapshot),
+					branch1Defect,
+					branch2Defect,
 					defectClaimed,
 					reasoningMismatch,
 					confirmedDefect,

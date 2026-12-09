@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- Added domain-general **Negative-Path, Rejection & Precedence-Conflict Verification** across `adversarial_check`, `verify_probe`, and `agent_before_settle`:
+  - **Parallel Negative-Path & Precedence-Conflict Breaker (`adversarial_check` `code_review` mode)**: fixed the parallel wiring blind spot where `blind-solver`'s checklist could not trigger arbitration when `grounded-verifier` anchored on happy paths; `code_review` mode now runs two active parallel grounded auditors (`completeness-verifier` + dedicated `negative-path-breaker` hunting invalid/malformed inputs, explicit-vs-implicit override/collision precedence, opt-out/disabled flags, and degenerate/language-trap boundaries), both adjudicated by a high-effort `Specification Arbitrator` that emits `NEGATIVE_PROBE_CASE` alongside `REQUIRED_CORRECTION`.
+  - **Negative-Test Coverage Detector (`verify_probe` / `analyzeProbeNegativeCoverage`)**: inspects comment-stripped probe scripts for real exception/rejection assertions, error-value checks, opt-out polarity toggles, and nullish/empty boundaries, emitting an inline `[Happy-Path-Only Probe Notice]` whenever code-modification probes only test positive inputs.
+  - **Happy-Path-Only Settlement Gate (`agent_before_settle` / `evaluateSettlementGate`)**: blocks premature happy-path-only exits on modified source files once per run until both negative/conflict `verify_probe` coverage and `adversarial_check(mode='code_review')` have executed.
+
 ## 0.3.0
 
 - Fixed two domain-general verification grounding bugs in `adversarial_check` (`extensions/qwen4-boost.ts`):

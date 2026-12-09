@@ -1,6 +1,6 @@
 {
   "name": "pi-qwen4-boost",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "General reasoning and software-engineering accuracy booster for compact-active MoE models (Qwen4-35B-A3B, Qwen3, local reasoning models) in the pi coding agent.",
   "type": "module",
   "license": "MIT",

@@ -5,9 +5,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import {
+	analyzeProbeNegativeCoverage,
 	buildAuthoritativeSpecification,
 	collectWorkspaceCodeSnapshot,
 	computeTargetMaxTokens,
+	evaluateSettlementGate,
 	isVerificationBashCommand,
 	shouldApplyTokenGuard,
 } from "../extensions/qwen4-boost.ts";
@@ -282,5 +284,95 @@ describe("qwen4-boost helpers", () => {
 		// No duplication when caller already passed the full prompt
 		const deduplicated = buildAuthoritativeSpecification(userPrompt, userPrompt);
 		assert.equal(deduplicated, userPrompt);
+	});
+
+	it("distinguishes happy-path-only probes from negative/rejection/opt-out probes across runtimes", () => {
+		// Happy-path Python probe (even with misleading comments) -> false
+		const pyHappy = [
+			"# test invalid error and exception edge cases",
+			"import parser",
+			"assert parser.parse('a,b') == ['a', 'b']",
+			"print('OK')",
+		].join("\n");
+		assert.equal(analyzeProbeNegativeCoverage(pyHappy, "python").hasNegativeCoverage, false);
+
+		// Python probe with real try/except negative check -> true
+		const pyNeg = [
+			"import parser",
+			"assert parser.parse('a') == ['a']",
+			"try:",
+			"    parser.parse('')",
+			"    raise AssertionError('expected ValueError')",
+			"except ValueError:",
+			"    pass",
+		].join("\n");
+		const pyNegCov = analyzeProbeNegativeCoverage(pyNeg, "python");
+		assert.equal(pyNegCov.hasNegativeCoverage, true);
+		assert.ok(pyNegCov.signals.includes("exception_or_rejection_path"));
+
+		// Happy-path TS/Node probe -> false
+		const tsHappy = "import assert from 'node:assert/strict';\nassert.equal(1 + 2, 3);\n";
+		assert.equal(analyzeProbeNegativeCoverage(tsHappy, "node").hasNegativeCoverage, false);
+
+		// TS/Node probe testing opt-out flag (`false`) + assert.throws -> true
+		const tsNeg = [
+			"import assert from 'node:assert/strict';",
+			"const disabled = serialize(err, { includeStack: false });",
+			"assert.equal(disabled.stack, undefined);",
+			"assert.throws(() => serialize(null));",
+		].join("\n");
+		const tsNegCov = analyzeProbeNegativeCoverage(tsNeg, "node");
+		assert.equal(tsNegCov.hasNegativeCoverage, true);
+		assert.ok(tsNegCov.signals.includes("exception_or_rejection_path"));
+		assert.ok(tsNegCov.signals.includes("opt_out_or_disabled_flag"));
+	});
+
+	it("gates happy-path-only exits in evaluateSettlementGate while allowing clean negative+adversarial exits", () => {
+		// 1. Pure reasoning run (no dirty files) -> never blocks
+		assert.equal(
+			evaluateSettlementGate({
+				dirtyCodeFiles: new Set(),
+				verifiedSinceLastEdit: true,
+				negativeProbeVerified: false,
+				adversarialCheckCount: 0,
+				settleGuardCount: 0,
+			}).shouldBlock,
+			false,
+		);
+
+		// 2. Modified code with only happy-path bash test -> blocks for missing negative probe + adversarial_check
+		const happyOnlyGate = evaluateSettlementGate({
+			dirtyCodeFiles: new Set(["src/serializer.ts"]),
+			verifiedSinceLastEdit: true,
+			negativeProbeVerified: false,
+			adversarialCheckCount: 0,
+			settleGuardCount: 0,
+		});
+		assert.equal(happyOnlyGate.shouldBlock, true);
+		assert.deepEqual(happyOnlyGate.missingReasons, ["missing_negative_probe", "missing_adversarial_check"]);
+		assert.match(happyOnlyGate.promptMessage, /NEGATIVE, REJECTION & CONFLICT/);
+		assert.match(happyOnlyGate.promptMessage, /adversarial_check/);
+
+		// 3. Modified code with negative probe + adversarial_check + verified latest edit -> settles cleanly!
+		const fullGate = evaluateSettlementGate({
+			dirtyCodeFiles: new Set(["src/serializer.ts"]),
+			verifiedSinceLastEdit: true,
+			negativeProbeVerified: true,
+			adversarialCheckCount: 1,
+			settleGuardCount: 0,
+		});
+		assert.equal(fullGate.shouldBlock, false);
+
+		// 4. Never loops more than once per user prompt
+		assert.equal(
+			evaluateSettlementGate({
+				dirtyCodeFiles: new Set(["src/serializer.ts"]),
+				verifiedSinceLastEdit: false,
+				negativeProbeVerified: false,
+				adversarialCheckCount: 0,
+				settleGuardCount: 1,
+			}).shouldBlock,
+			false,
+		);
 	});
 });
