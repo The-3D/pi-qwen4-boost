@@ -8,3 +8,5 @@ __pycache__/
 benchmarks/*results.json
 benchmarks/.swe_venv/
 benchmarks/.swe_repo_cache/
+benchmarks/.deep_swe_repo/
+benchmarks/.deepswe_cache/

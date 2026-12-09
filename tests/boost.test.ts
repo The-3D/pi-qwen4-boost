@@ -1,9 +1,12 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import {
+	buildAuthoritativeSpecification,
+	collectWorkspaceCodeSnapshot,
 	computeTargetMaxTokens,
 	isVerificationBashCommand,
 	shouldApplyTokenGuard,
@@ -236,5 +239,48 @@ describe("qwen4-boost helpers", () => {
 		assert.equal(isVerificationBashCommand("pytest -q"), true);
 		assert.equal(isVerificationBashCommand("cd app && npm test"), true);
 		assert.equal(isVerificationBashCommand("python3 -m unittest"), true);
+	});
+
+	it("captures changed hunks well past line 260 in large git files and discovers bash-modified files", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-snap-git-"));
+		try {
+			execFileSync("git", ["init", "-q"], { cwd: tmpDir });
+			execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tmpDir });
+			execFileSync("git", ["config", "user.name", "Tester"], { cwd: tmpDir });
+
+			const origLines: string[] = ["import os", "import sys", ""];
+			for (let i = 4; i <= 1000; i++) {
+				origLines.push(`def helper_${i}(x: int) -> int: return x + ${i}`);
+			}
+			const bigPath = path.join(tmpDir, "router.py");
+			fs.writeFileSync(bigPath, origLines.join("\n") + "\n", "utf8");
+			execFileSync("git", ["add", "router.py"], { cwd: tmpDir });
+			execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: tmpDir });
+
+			// Modify line 850 (well past old 260-line limit) without passing router.py in dirtyFiles
+			origLines[849] = "def helper_850(x: int) -> int: return x * 999  # UPDATED_AT_L850";
+			fs.writeFileSync(bigPath, origLines.join("\n") + "\n", "utf8");
+
+			const snap = collectWorkspaceCodeSnapshot(tmpDir, new Set());
+			assert.match(snap, /L1: import os/, "Should preserve top-of-file imports");
+			assert.match(snap, /L850: def helper_850\(x: int\) -> int: return x \* 999  # UPDATED_AT_L850/);
+			assert.match(snap, /--- Unified Diff \(router\.py\) ---/);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("grounds adversarial specification against the authoritative user prompt when caller summary omits clauses", () => {
+		const userPrompt =
+			"Implement parseDirective(line):\n1. Support comma-separated rule IDs.\n2. Support trailing `-- reason` justification.\n3. Reject empty rule lists with ValueError.";
+		const agentParaphrase = "Implement parseDirective(line) with comma-separated rule IDs.";
+		const combined = buildAuthoritativeSpecification(agentParaphrase, userPrompt);
+		assert.match(combined, /Authoritative Original User Request/);
+		assert.match(combined, /Reject empty rule lists with ValueError/);
+		assert.match(combined, /Agent Problem Summary/);
+
+		// No duplication when caller already passed the full prompt
+		const deduplicated = buildAuthoritativeSpecification(userPrompt, userPrompt);
+		assert.equal(deduplicated, userPrompt);
 	});
 });

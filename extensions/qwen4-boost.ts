@@ -1,5 +1,5 @@
 /**
- * pi-qwen4-boost (v0.2)
+ * pi-qwen4-boost (v0.3)
  *
  * General reasoning & software-engineering accuracy booster for Qwen4-35B-A3B
  * and compact-active MoE reasoning models in @earendil-works/pi-coding-agent.
@@ -13,13 +13,14 @@
  * 3. `verify_probe`: zero-residue ephemeral verification runner (`python`, `node`
  *    with native TypeScript `.mts` + relative workspace imports, and `bash`).
  * 4. `adversarial_check`: grounded 2-stage parallel verification (`Blind Solver` +
- *    `Grounded Defect/Aliasing Verifier` with automatic workspace modified-file
- *    attachment + conditional `Specification Arbitrator` that blocks false-positive
- *    red-team regressions).
+ *    `Grounded Defect/Aliasing Verifier` with hunk-aware workspace diff/window
+ *    attachment, authoritative user-request spec grounding from `before_agent_start`,
+ *    and conditional `Specification Arbitrator` that blocks false-positive regressions).
  * 5. Post-Edit Verification Guard (`agent_before_settle`): ensures modified source
  *    files receive at least one passing verification check before final settlement.
  */
 
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Api, AssistantMessage, Model, ThinkingLevel } from "@earendil-works/pi-ai";
@@ -39,7 +40,11 @@ interface PerRunVerificationState {
 	dirtyCodeFiles: Set<string>;
 	verifiedSinceLastEdit: boolean;
 	settleGuardCount: number;
+	activeUserPrompt: string;
 }
+
+const LOCK_OR_GENERATED_FILE_RE =
+	/(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|uv\.lock|node_modules|dist|build|coverage|__pycache__|\.pytest_cache)(?:\/|$)/i;
 
 const DOC_ONLY_FILE_RE =
 	/(?:^|\/)(?:LICENSE|NOTICE|AUTHORS|CHANGELOG|README)(?:\.[A-Za-z0-9]+)?$|\.(?:md|markdown|txt|rst|adoc|png|jpe?g|gif|svg|webp|ico|pdf)$/i;
@@ -162,50 +167,225 @@ function extractAssistantText(msg: AssistantMessage): string {
 	return textParts.join("\n\n");
 }
 
-function collectWorkspaceCodeSnapshot(cwd: string, dirtyFiles: ReadonlySet<string>, maxTotalChars = 22000): string {
-	const filesToRead: string[] = [];
+function runGitQuiet(cwd: string, args: string[]): string | null {
+	try {
+		return execFileSync("git", args, {
+			cwd,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			timeout: 4000,
+			maxBuffer: 4 * 1024 * 1024,
+		});
+	} catch {
+		return null;
+	}
+}
+
+function parseDiffChangedWindows(diffZeroText: string, totalLines: number, pad = 40): Array<[number, number]> {
+	const rawRanges: Array<[number, number]> = [];
+	// Include top-of-file header window (imports, constants, exported types)
+	rawRanges.push([1, Math.min(totalLines, 55)]);
+
+	const hunkRe = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@/gm;
+	let m: RegExpExecArray | null;
+	while ((m = hunkRe.exec(diffZeroText)) !== null) {
+		const start = Math.max(1, Number.parseInt(m[1] ?? "1", 10));
+		const count = m[2] !== undefined ? Math.max(1, Number.parseInt(m[2], 10)) : 1;
+		const lo = Math.max(1, start - pad);
+		const hi = Math.min(totalLines, start + count - 1 + pad);
+		rawRanges.push([lo, hi]);
+	}
+
+	rawRanges.sort((a, b) => a[0] - b[0]);
+	const merged: Array<[number, number]> = [];
+	for (const [lo, hi] of rawRanges) {
+		const prev = merged[merged.length - 1];
+		if (prev && lo <= prev[1] + 5) {
+			prev[1] = Math.max(prev[1], hi);
+		} else {
+			merged.push([lo, hi]);
+		}
+	}
+	return merged;
+}
+
+export function buildAuthoritativeSpecification(
+	callerProblem: string,
+	activeUserPrompt: string,
+	maxPromptChars = 18000,
+): string {
+	const summary = callerProblem.trim();
+	const rawPrompt = activeUserPrompt.trim();
+	if (!rawPrompt) return summary;
+
+	// If callerProblem already contains the full user prompt verbatim, avoid duplication.
+	const normSummary = summary.replace(/\s+/g, " ");
+	const normPrompt = rawPrompt.replace(/\s+/g, " ");
+	if (normSummary.includes(normPrompt)) {
+		return summary;
+	}
+
+	let boundedPrompt = rawPrompt;
+	if (boundedPrompt.length > maxPromptChars) {
+		const headLen = Math.floor(maxPromptChars * 0.67);
+		const tailLen = maxPromptChars - headLen;
+		boundedPrompt =
+			`${boundedPrompt.slice(0, headLen)}\n\n` +
+			`[... ${boundedPrompt.length - maxPromptChars} middle chars omitted ...]\n\n` +
+			`${boundedPrompt.slice(boundedPrompt.length - tailLen)}`;
+	}
+
+	if (!summary || normPrompt.includes(normSummary)) {
+		return boundedPrompt;
+	}
+
+	return (
+		`Authoritative Original User Request (ground truth — verify EVERY requirement, edge case, option, return shape, and error rule against this):\n` +
+		`${boundedPrompt}\n\n` +
+		`Agent Problem Summary / Focus:\n${summary}`
+	);
+}
+
+export function collectWorkspaceCodeSnapshot(
+	cwd: string,
+	dirtyFiles: ReadonlySet<string>,
+	maxTotalChars = 32000,
+): string {
+	const isGitRepo = runGitQuiet(cwd, ["rev-parse", "--is-inside-work-tree"])?.trim() === "true";
+	const effectiveDirtyAbs = new Set<string>();
+
 	for (const f of dirtyFiles) {
 		const abs = path.isAbsolute(f) ? f : path.resolve(cwd, f);
-		if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-			filesToRead.push(abs);
+		const rel = path.relative(cwd, abs);
+		if (
+			!DOC_ONLY_FILE_RE.test(rel) &&
+			!LOCK_OR_GENERATED_FILE_RE.test(rel) &&
+			!path.basename(abs).startsWith(".pi_verify_probe_") &&
+			fs.existsSync(abs) &&
+			fs.statSync(abs).isFile()
+		) {
+			effectiveDirtyAbs.add(abs);
 		}
 	}
 
-	// Also include small sibling source files in the same directories so cross-file caller contracts are visible!
+	// Also discover any source files modified or created via `bash` scripts via `git status --porcelain`
+	if (isGitRepo) {
+		const statusOut = runGitQuiet(cwd, ["status", "--porcelain", "-uall"]);
+		if (statusOut) {
+			for (const rawLine of statusOut.split(/\r?\n/)) {
+				if (rawLine.length < 4) continue;
+				let relPath = rawLine.slice(3).trim();
+				const arrowIdx = relPath.indexOf(" -> ");
+				if (arrowIdx >= 0) relPath = relPath.slice(arrowIdx + 4).trim();
+				if (relPath.startsWith('"') && relPath.endsWith('"')) {
+					relPath = relPath.slice(1, -1);
+				}
+				if (
+					!relPath ||
+					DOC_ONLY_FILE_RE.test(relPath) ||
+					LOCK_OR_GENERATED_FILE_RE.test(relPath) ||
+					path.basename(relPath).startsWith(".pi_verify_probe_")
+				) {
+					continue;
+				}
+				const abs = path.resolve(cwd, relPath);
+				if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+					effectiveDirtyAbs.add(abs);
+				}
+			}
+		}
+	}
+
+	const filesToRead: string[] = [...effectiveDirtyAbs];
+
+	// Also include small sibling source files in the same directories so cross-file caller contracts are visible
 	const seen = new Set(filesToRead);
-	for (const abs of [...filesToRead]) {
+	for (const abs of [...effectiveDirtyAbs]) {
+		if (filesToRead.length >= 10) break;
 		const dir = path.dirname(abs);
 		try {
 			for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
 				if (!entry.isFile()) continue;
 				if (entry.name.startsWith(".pi_verify_probe_")) continue;
 				const siblingAbs = path.join(dir, entry.name);
-				if (seen.has(siblingAbs) || DOC_ONLY_FILE_RE.test(entry.name)) continue;
+				const siblingRel = path.relative(cwd, siblingAbs);
+				if (
+					seen.has(siblingAbs) ||
+					DOC_ONLY_FILE_RE.test(entry.name) ||
+					LOCK_OR_GENERATED_FILE_RE.test(siblingRel)
+				) {
+					continue;
+				}
 				if (/\.(?:py|ts|tsx|js|mjs|cjs|rs|go|java|c|cpp|h|hpp)$/i.test(entry.name)) {
 					seen.add(siblingAbs);
 					filesToRead.push(siblingAbs);
 				}
-				if (filesToRead.length >= 8) break;
+				if (filesToRead.length >= 10) break;
 			}
 		} catch {
 			// ignore
 		}
-		if (filesToRead.length >= 8) break;
 	}
 
 	const chunks: string[] = [];
 	let usedChars = 0;
+	const FULL_FILE_LINE_THRESHOLD = 320;
+
 	for (const abs of filesToRead) {
 		try {
 			const raw = fs.readFileSync(abs, "utf8");
+			const lines = raw.split(/\r?\n/);
 			const rel = path.relative(cwd, abs);
-			const tag = dirtyFiles.has(rel) || dirtyFiles.has(abs) ? "modified" : "sibling";
-			const numbered = raw
-				.split(/\r?\n/)
-				.slice(0, 260)
-				.map((ln, idx) => `L${idx + 1}: ${ln}`)
-				.join("\n");
-			const block = `=== File: ${rel} (${tag}) ===\n${numbered}`;
+			const isModified = effectiveDirtyAbs.has(abs);
+			const tag = isModified ? "modified" : "sibling";
+
+			let bodyText = "";
+			if (lines.length <= FULL_FILE_LINE_THRESHOLD) {
+				bodyText = lines.map((ln, idx) => `L${idx + 1}: ${ln}`).join("\n");
+				if (isGitRepo && isModified) {
+					const compactDiff = runGitQuiet(cwd, ["diff", "HEAD", "-U3", "--", rel])?.trim();
+					if (compactDiff) {
+						bodyText += `\n\n--- Unified Diff (${rel}) ---\n${compactDiff.slice(0, 6000)}`;
+					}
+				}
+			} else if (isGitRepo && isModified) {
+				const diffZero = runGitQuiet(cwd, ["diff", "HEAD", "-U0", "--", rel]) ?? "";
+				const diffCompact = runGitQuiet(cwd, ["diff", "HEAD", "-U5", "--", rel])?.trim() ?? "";
+				if (diffZero.trim()) {
+					const windows = parseDiffChangedWindows(diffZero, lines.length, 40);
+					const renderedWindows = windows.map(([lo, hi]) => {
+						const slice = lines
+							.slice(lo - 1, hi)
+							.map((ln, idx) => `L${lo + idx}: ${ln}`)
+							.join("\n");
+						return `--- Lines L${lo}..L${hi} of ${lines.length} ---\n${slice}`;
+					});
+					bodyText = renderedWindows.join("\n...\n");
+					if (diffCompact) {
+						bodyText += `\n\n--- Unified Diff (${rel}) ---\n${diffCompact.slice(0, 8000)}`;
+					}
+				} else {
+					// Newly created untracked large file: include head + tail with exact line numbers
+					const head = lines
+						.slice(0, 200)
+						.map((ln, idx) => `L${idx + 1}: ${ln}`)
+						.join("\n");
+					const tailStart = Math.max(200, lines.length - 120);
+					const tail = lines
+						.slice(tailStart)
+						.map((ln, idx) => `L${tailStart + idx + 1}: ${ln}`)
+						.join("\n");
+					bodyText = `${head}\n...\n${tail}`;
+				}
+			} else {
+				// Large unmodified sibling file: include top declarations/exports
+				bodyText = lines
+					.slice(0, 180)
+					.map((ln, idx) => `L${idx + 1}: ${ln}`)
+					.join("\n");
+			}
+
+			const block = `=== File: ${rel} (${tag}, ${lines.length} lines) ===\n${bodyText}`;
 			if (usedChars + block.length > maxTotalChars && chunks.length > 0) break;
 			chunks.push(block);
 			usedChars += block.length;
@@ -238,6 +418,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		dirtyCodeFiles: new Set<string>(),
 		verifiedSinceLastEdit: true,
 		settleGuardCount: 0,
+		activeUserPrompt: "",
 	};
 
 	pi.registerFlag("no-qwen-boost", {
@@ -290,9 +471,12 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	});
 
 	// -------------------------------------------------------------------------
-	// 2. Cache-Safe Reasoning & Verification Guidelines
+	// 2. Cache-Safe Reasoning & Verification Guidelines + User Prompt Capture
 	// -------------------------------------------------------------------------
 	pi.on("before_agent_start", (event) => {
+		if (event.messageType === "user" && typeof event.prompt === "string" && event.prompt.trim()) {
+			runState.activeUserPrompt = event.prompt.trim();
+		}
 		if (!isBoostEnabled()) return;
 		const guidelines = event.systemPromptOptions.promptGuidelines;
 		for (const bullet of CORE_REASONING_GUIDELINES) {
@@ -557,26 +741,28 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				}
 			};
 
+			const authoritativeSpec = buildAuthoritativeSpecification(params.problem, runState.activeUserPrompt);
+
 			const blindSystem =
 				autoMode === "code_review"
-					? "You are an independent principal engineer deriving required behavioral invariants from first principles WITHOUT seeing the candidate explanation. List the 5 sharpest edge-case invariants required by the specification (especially nested input/output deep-copy isolation, language type quirks like bool-vs-int or null/NaN handling, boundary `<` vs `<=`, and cross-file error/return contracts). End with `KEY_INVARIANTS_READY`."
+					? "You are an independent principal engineer deriving a complete requirement checklist and sharp edge-case invariants directly from the Authoritative Specification WITHOUT seeing the candidate implementation. Enumerate every distinct behavioral requirement, option/flag, return shape, error condition, deep-copy isolation rule, and type/boundary invariant required by the specification so nothing can be silently omitted. End with `KEY_INVARIANTS_READY`."
 					: "You are an independent first-principles solver. Solve the problem from scratch WITHOUT seeing any candidate answer. Verify small cases, parity/sign rules, and never assume 1/2 symmetry unless you exhibit an explicit constraint-preserving bijection that reverses the target condition. End with `INDEPENDENT_FINAL_ANSWER: <exact answer>` on its own line.";
 
 			const blindUser =
 				autoMode === "code_review"
-					? `Problem / Specification:\n${params.problem.trim()}`
-					: `Problem / Specification:\n${params.problem.trim()}${params.context?.trim() ? `\n\nSupporting Context:\n${params.context.trim()}` : ""}`;
+					? `Problem / Specification:\n${authoritativeSpec}`
+					: `Problem / Specification:\n${authoritativeSpec}${params.context?.trim() ? `\n\nSupporting Context:\n${params.context.trim()}` : ""}`;
 
 			const verifierSystem =
 				autoMode === "code_review"
-					? "You are a grounded software verifier inspecting actual workspace source files against a specification.\n" +
-						"Check specifically for concrete, reproducible bugs in the actual code on disk:\n" +
-						"1. Shallow-vs-deep copy aliasing (`dict(x)` / `{...x}` / `slice()` leaving nested arrays/lists/dicts/Maps/Sets shared so caller or task mutations leak across runs or sibling callers).\n" +
-						"2. Language type-system traps (e.g., in Python `isinstance(True, int)` is True so `True == 1` and `True > 0` unless `bool` is excluded explicitly; falsy `0`/`''` treated as `None`; in JS/TS `URIError` / boundary `<=` vs `<`).\n" +
-						"3. Cross-file caller/callee contract mismatches (e.g., changing a helper to swallow an error when a caller relies on catching that error to return `null`, or vice versa).\n" +
-						"4. Unsatisfied boundary conditions from the Problem / Specification.\n" +
-						"STRICT ANTI-HALLUCINATION RULE: Do NOT invent speculative style nits or extra requirements not in the specification. Only flag a defect if you can construct a concrete input + call sequence that produces the wrong result on the actual code.\n" +
-						"End with EITHER:\n`VERDICT: VERIFIED`\nOR:\n`VERDICT: DEFECT_FOUND`\n`WITNESS: <concrete input and line-level failure trace>`"
+					? "You are a grounded software verifier auditing actual workspace source files and unified diffs clause-by-clause against the Authoritative Specification.\n" +
+						"Check specifically for concrete, reproducible defects or omitted requirements in the actual code on disk:\n" +
+						"1. Omitted specification clauses: check every requirement, option/parameter, return field, formatting rule, and error/exception path in the Authoritative Specification against the actual code/diff to ensure no requirement was overlooked or only partially wired.\n" +
+						"2. Shallow-vs-deep copy aliasing (`dict(x)` / `{...x}` / `slice()` leaving nested arrays/lists/dicts/Maps/Sets shared so caller or task mutations leak across runs or sibling callers).\n" +
+						"3. Language type-system traps (e.g., in Python `isinstance(True, int)` is True so `True == 1` and `True > 0` unless `bool` is excluded explicitly; falsy `0`/`''`/`False` treated as `None`; in JS/TS `URIError` / boundary `<=` vs `<`).\n" +
+						"4. Cross-file caller/callee contract mismatches or unintended regressions in existing code paths.\n" +
+						"STRICT ANTI-HALLUCINATION RULE: Do NOT invent speculative style nits or extra requirements not stated or implied by the specification. Only flag a defect if you can point to an unimplemented specification requirement or construct a concrete input + call sequence that produces the wrong result on the actual code.\n" +
+						"End with EITHER:\n`VERDICT: VERIFIED`\nOR:\n`VERDICT: DEFECT_FOUND`\n`WITNESS: <missing spec clause or concrete input + line-level failure trace>`"
 					: "You are a rigorous mathematical and logical verifier.\n" +
 						"Check the Candidate Solution step-by-step for concrete errors:\n" +
 						"1. False symmetry assumptions (e.g., dividing by 2 for `f(a) < f(b)` when `a` and `b` have asymmetric forbidden sets or when 180-degree reversal preserves `<` instead of flipping it).\n" +
@@ -586,7 +772,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 						"End with EITHER:\n`VERDICT: VERIFIED`\nOR:\n`VERDICT: DEFECT_FOUND`\n`WITNESS: <exact flaw or counterexample>`";
 
 			const verifierUser =
-				`Problem / Specification:\n${params.problem.trim()}${fullContextSection}\n\n` +
+				`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n\n` +
 				`Candidate Solution:\n${params.candidateSolution.trim()}`;
 
 			const [blindRes, verifierRes] = await Promise.all([
@@ -615,7 +801,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					"3. CONFIRM genuine bugs/errors: if the witness or blind derivation exposes a real mathematical mistake or reproducible bug under the specification, output `ARBITRATOR_DECISION: CONFIRMED_DEFECT` followed by `REQUIRED_CORRECTION: <exact minimal fix or corrected value>`.";
 
 				const arbUser =
-					`Problem / Specification:\n${params.problem.trim()}${fullContextSection}\n\n` +
+					`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n\n` +
 					`Candidate Solution:\n${params.candidateSolution.trim()}\n\n` +
 					`Independent Derivation:\n${blindRes.text}\n\n` +
 					`Grounded Verifier Output:\n${verifierRes.text}`;
@@ -662,6 +848,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		runState.activeUserPrompt = "";
 		updateFooterStatus(ctx);
 	});
 

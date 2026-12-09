@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- Fixed two domain-general verification grounding bugs in `adversarial_check` (`extensions/qwen4-boost.ts`):
+  - **Hunk-aware large-file workspace snapshots**: replaced the fixed `1..260` line cap in `collectWorkspaceCodeSnapshot` with git-hunk-aware line-numbered windows (`L1..L55` imports/types + `±40`-line windows around every modified hunk at any depth in the file + unified diff against `HEAD`), plus automatic discovery of files modified or created via `bash` (`git status --porcelain`).
+  - **Authoritative user-request specification grounding**: captures the user's raw prompt on `before_agent_start` (`event.prompt`) and feeds it via `buildAuthoritativeSpecification` into `adversarial_check` alongside the agent's problem summary so the blind checklist, grounded verifier, and specification arbitrator audit clause-by-clause against what the user actually asked rather than only the agent's paraphrase.
+
 ## 0.2.0
 
 - Upgraded `adversarial_check` to a grounded 2-stage parallel consensus + conditional **Specification Arbitrator** architecture:
