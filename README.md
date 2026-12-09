@@ -6,7 +6,18 @@ General reasoning and multi-file software-engineering accuracy package for [`@ea
 
 ---
 
-## Head-to-Head Benchmark Results (`Qwen4-35B-A3B-NVFP4` on `pi` v1.8.0)
+## Benchmark Results (`Qwen4-35B-A3B-NVFP4` on `pi` v1.8.0)
+
+### 1. Public Industry Benchmarks vs. Official Published `35B-A3B` Reference Numbers
+
+Evaluated on official HuggingFace splits (`princeton-nlp/SWE-bench_Verified` and `livecodebench/code_generation_lite` `test6.jsonl` / `v6`) using deterministic fixed-seed (`seed=42`) stratified sampling matching exact official difficulty proportions, running 4-bit `Qwen4-35B-A3B-NVFP4` locally on Basalt (`--thinking high`) with `pi + pi-qwen4-boost (v0.2)`:
+
+| Public Benchmark | `Qwen4-35B-A3B` Single-Pass / Official Chart | `Qwen3.5-35B-A3B` Official Ref | `Qwen3.6-35B-A3B` Official Ref | **`Qwen4-35B-A3B-NVFP4` + `pi-qwen4-boost (v0.2)`** |
+|---|---:|---:|---:|---:|
+| **SWE-bench Verified** ([`benchmarks/SWEBENCH_RESULTS.md`](./benchmarks/SWEBENCH_RESULTS.md)) | — *(61.8% DeepSWE v1.1)* | 70.0% | 73.4% | **85.0% (17/20)** |
+| **LiveCodeBench v6** ([`benchmarks/LIVECODEBENCH_RESULTS.md`](./benchmarks/LIVECODEBENCH_RESULTS.md)) | 70.9% *(124/175 BF16)* | 74.6% | 80.4% | **85.0% (34/40)** *(Easy 100%, Med 91.7%, Hard 72.2%)* |
+
+### 2. Head-to-Head Controlled Ablation: Stock `pi` vs. `pi + pi-qwen4-boost`
 
 Evaluated head-to-head against stock `pi` (`--no-extensions --no-skills`) using identical `models.json`, `--thinking high`, and prompts on local `Qwen4-35B-A3B-NVFP4` (Basalt v0.7.0 + `DFlash2`). All coding tasks are graded by external hidden test suites that never exist inside the workspace during agent execution.
 
