@@ -65,6 +65,18 @@ export interface PerRunVerificationState {
 	editsSinceLastAudit: number;
 	thrashWarningCount: number;
 	warnedMutatedTestFiles: Set<string>;
+	lastToolCallSig: string;
+	consecutiveDuplicateCalls: number;
+	recentReadOnlyCallSigs: string[];
+	lastDuplicateNotice: string | null;
+	consecutiveEditErrorsByFile: Map<string, number>;
+	pendingPostCompactionSpecRestore: boolean;
+}
+
+export interface DuplicateCallGuardState {
+	lastToolCallSig: string;
+	consecutiveDuplicateCalls: number;
+	recentReadOnlyCallSigs: string[];
 }
 
 export interface ProbeNegativeCoverage {
@@ -96,6 +108,66 @@ const TARGET_MODEL_HINT_RE =
 const DEFAULT_BASH_TIMEOUT_SEC = 90;
 const MAX_BASH_TIMEOUT_SEC = 180;
 const DEFAULT_CODING_TEMPERATURE = 0.6;
+const CONTEXT_HEADROOM_SAFETY_TOKENS = 2048;
+const MIN_HEADROOM_CLAMP_TOKENS = 8192;
+const READONLY_PINGPONG_WINDOW = 8;
+
+export function countPayloadToolResults(payload: Record<string, unknown>): number {
+	const messages = payload.messages;
+	if (!Array.isArray(messages)) return 0;
+	let count = 0;
+	for (const msg of messages) {
+		if (!msg || typeof msg !== "object") continue;
+		const rec = msg as Record<string, unknown>;
+		if (rec.role === "tool" || rec.role === "toolResult") {
+			count += 1;
+			continue;
+		}
+		if (Array.isArray(rec.content)) {
+			for (const part of rec.content) {
+				if (part && typeof part === "object") {
+					const pType = (part as Record<string, unknown>).type;
+					if (pType === "tool_result" || pType === "function_call_output") {
+						count += 1;
+					}
+				}
+			}
+		}
+	}
+	return count;
+}
+
+function measureStructuredChars(val: unknown, depth = 0): number {
+	if (depth > 8 || val === null || val === undefined) return 0;
+	if (typeof val === "string") return val.length;
+	if (typeof val === "number" || typeof val === "boolean") return 8;
+	if (Array.isArray(val)) {
+		let sum = 2;
+		for (const item of val) {
+			sum += measureStructuredChars(item, depth + 1) + 2;
+		}
+		return sum;
+	}
+	if (typeof val === "object") {
+		let sum = 2;
+		for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+			sum += k.length + measureStructuredChars(v, depth + 1) + 4;
+		}
+		return sum;
+	}
+	return 0;
+}
+
+export function estimatePayloadPromptTokens(payload: Record<string, unknown>): number {
+	let chars = 0;
+	if (payload.system !== undefined) chars += measureStructuredChars(payload.system);
+	if (payload.instructions !== undefined) chars += measureStructuredChars(payload.instructions);
+	if (payload.messages !== undefined) chars += measureStructuredChars(payload.messages);
+	if (payload.tools !== undefined) chars += measureStructuredChars(payload.tools);
+	if (chars <= 0) return 0;
+	// Conservative ~3.7 chars/token estimate for code/JSON transcripts
+	return Math.ceil(chars / 3.7);
+}
 
 const CORE_REASONING_GUIDELINES = [
 	"Before committing to a formula, deduction, or patch, pin exact input domains, ordering/tie-break rules, type/sign/rounding semantics, deep-vs-shallow mutation isolation, and degenerate boundary cases (0, 1, -1, empty, duplicates, extremes); never assume 1/2 symmetry without verifying an explicit constraint-preserving bijection.",
@@ -205,6 +277,10 @@ export function computeTargetMaxTokens(
 	model: Model<Api> | undefined,
 	thinkingLevel: string | undefined,
 	payloadEffort: unknown,
+	options: {
+		toolResultCount?: number;
+		unboundedXHigh?: boolean;
+	} = {},
 ): number {
 	if (payloadEffort === "off" || (payloadEffort === undefined && thinkingLevel === "off")) {
 		return 16384;
@@ -215,12 +291,20 @@ export function computeTargetMaxTokens(
 		thinkingLevel === "xhigh" ||
 		thinkingLevel === "max";
 	const effort = typeof payloadEffort === "string" ? payloadEffort : thinkingLevel;
-	const desired =
-		isXHigh
-			? 49152
-			: effort === "high" || effort === "medium" || model?.reasoning
-				? 32768
-				: 16384;
+	// Preserve full 49,152 max_tokens for single-turn reasoning and initial Turn 0/1 architectural planning,
+	// then pace iterative tool-loop turns (`toolResultCount >= 2`) at 32,768 so 35k-token single-turn monologues
+	// do not burn context into premature mid-task compaction or wall-clock starvation.
+	const inIterativeToolLoop =
+		(options.toolResultCount ?? 0) >= 2 &&
+		!options.unboundedXHigh &&
+		process.env.QWEN_BOOST_XHIGH_UNBOUNDED !== "1";
+	const desired = isXHigh
+		? inIterativeToolLoop
+			? 32768
+			: 49152
+		: effort === "high" || effort === "medium" || model?.reasoning
+			? 32768
+			: 16384;
 	const contextWindow = model?.contextWindow ?? 131072;
 	const safeCeiling = Math.max(16384, Math.floor(contextWindow * 0.5));
 	return Math.min(desired, safeCeiling);
@@ -246,6 +330,8 @@ export function applyProviderRequestGuards(
 		tempGuard?: boolean;
 		codingTemperature?: number;
 		forceAllModels?: boolean;
+		contextTokens?: number | null;
+		unboundedXHigh?: boolean;
 	} = {},
 ): Record<string, unknown> | undefined {
 	if (!shouldApplyTokenGuard(model, options.forceAllModels ?? false)) {
@@ -256,14 +342,43 @@ export function applyProviderRequestGuards(
 	const next: Record<string, unknown> = { ...payload };
 
 	if (options.tokenGuard !== false) {
-		const targetMin = computeTargetMaxTokens(model, thinkingLevel, payload.reasoning_effort);
-		if (typeof next.max_tokens === "number" && next.max_tokens < targetMin) {
-			next.max_tokens = targetMin;
-			mutated = true;
+		const toolResultCount = countPayloadToolResults(payload);
+		let targetTokens = computeTargetMaxTokens(model, thinkingLevel, payload.reasoning_effort, {
+			toolResultCount,
+			unboundedXHigh: options.unboundedXHigh,
+		});
+
+		// Clamp output token budget to remaining context-window headroom so strict engines (e.g. Basalt/vLLM)
+		// never reject 75%-full sessions with HTTP 400 (`prompt + max_tokens > contextWindow`) and force
+		// premature context compaction while 20k-48k tokens of KV room still remain.
+		const contextWindow = model?.contextWindow ?? 0;
+		const estPromptTokens = Math.max(
+			typeof options.contextTokens === "number" && options.contextTokens > 0 ? options.contextTokens : 0,
+			estimatePayloadPromptTokens(payload),
+		);
+		let headroomCap: number | undefined;
+		if (contextWindow > 0 && estPromptTokens > 0) {
+			const remainingRoom = contextWindow - estPromptTokens - CONTEXT_HEADROOM_SAFETY_TOKENS;
+			headroomCap = Math.max(MIN_HEADROOM_CLAMP_TOKENS, remainingRoom);
+			if (targetTokens > headroomCap) {
+				targetTokens = headroomCap;
+			}
 		}
-		if (typeof next.max_completion_tokens === "number" && next.max_completion_tokens < targetMin) {
-			next.max_completion_tokens = targetMin;
-			mutated = true;
+
+		if (typeof next.max_tokens === "number") {
+			if (next.max_tokens < targetTokens || (headroomCap !== undefined && next.max_tokens > headroomCap)) {
+				next.max_tokens = targetTokens;
+				mutated = true;
+			}
+		}
+		if (typeof next.max_completion_tokens === "number") {
+			if (
+				next.max_completion_tokens < targetTokens ||
+				(headroomCap !== undefined && next.max_completion_tokens > headroomCap)
+			) {
+				next.max_completion_tokens = targetTokens;
+				mutated = true;
+			}
 		}
 		if (
 			thinkingLevel === "xhigh" &&
@@ -354,6 +469,161 @@ export function evaluateEditThrash(
 		`Stop incremental trial-and-error patching: 1) Run \`git diff HEAD -- ${relPath}\` (or \`code_slice\`) to inspect cumulative changes against \`HEAD\`, ` +
 		`2) Re-check exact specification, type, and caller contracts from first principles rather than layering workarounds, and ` +
 		`3) Run \`verify_probe\` or \`adversarial_check(mode="code_review")\` before making further edits.`
+	);
+}
+
+function canonicalizeValueForSignature(val: unknown, toolName: string, cwd?: string, keyName?: string): unknown {
+	if (val === null || val === undefined) return null;
+	if (typeof val === "string") {
+		if (keyName === "path" && cwd && val.trim()) {
+			return path.relative(cwd, path.resolve(cwd, val.trim())) || ".";
+		}
+		if (keyName === "command" && toolName === "bash") {
+			return val.trim();
+		}
+		return val;
+	}
+	if (typeof val !== "object") return val;
+	if (Array.isArray(val)) {
+		return val.map((item) => canonicalizeValueForSignature(item, toolName, cwd));
+	}
+	const out: Record<string, unknown> = {};
+	for (const k of Object.keys(val as Record<string, unknown>).sort()) {
+		if (toolName === "bash" && k === "timeout") continue;
+		const v = (val as Record<string, unknown>)[k];
+		if (v === undefined) continue;
+		out[k] = canonicalizeValueForSignature(v, toolName, cwd, k);
+	}
+	return out;
+}
+
+export function canonicalizeToolCallSignature(toolName: string, input: unknown, cwd?: string): string {
+	return `${toolName}:${JSON.stringify(canonicalizeValueForSignature(input ?? {}, toolName, cwd))}`;
+}
+
+export function isReadOnlyToolCall(toolName: string, input: unknown): boolean {
+	if (
+		toolName === "read" ||
+		toolName === "grep" ||
+		toolName === "find" ||
+		toolName === "ls" ||
+		toolName === "code_slice"
+	) {
+		return true;
+	}
+	if (toolName === "bash" && input && typeof input === "object") {
+		const cmd = (input as Record<string, unknown>).command;
+		if (typeof cmd === "string" && !isVerificationBashCommand(cmd)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function evaluateDuplicateToolCallGuard(
+	state: DuplicateCallGuardState,
+	toolName: string,
+	input: unknown,
+	cwd?: string,
+): {
+	block: boolean;
+	reason?: string;
+	warnOnSecondDuplicate?: string;
+	consecutiveCount: number;
+	windowReadOnlyCount: number;
+} {
+	const sig = canonicalizeToolCallSignature(toolName, input, cwd);
+	if (sig === state.lastToolCallSig) {
+		state.consecutiveDuplicateCalls += 1;
+	} else {
+		state.lastToolCallSig = sig;
+		state.consecutiveDuplicateCalls = 1;
+	}
+
+	const readOnly = isReadOnlyToolCall(toolName, input);
+	let windowReadOnlyCount = 0;
+	if (readOnly) {
+		state.recentReadOnlyCallSigs.push(sig);
+		if (state.recentReadOnlyCallSigs.length > READONLY_PINGPONG_WINDOW) {
+			state.recentReadOnlyCallSigs.splice(0, state.recentReadOnlyCallSigs.length - READONLY_PINGPONG_WINDOW);
+		}
+		for (const s of state.recentReadOnlyCallSigs) {
+			if (s === sig) windowReadOnlyCount += 1;
+		}
+	} else {
+		state.recentReadOnlyCallSigs.length = 0;
+	}
+
+	const hitConsecutiveLimit = state.consecutiveDuplicateCalls >= 3;
+	const hitPingPongLimit = readOnly && windowReadOnlyCount >= 4;
+	if (hitConsecutiveLimit || hitPingPongLimit) {
+		const guidance =
+			toolName === "read" || toolName === "code_slice" || toolName === "grep" || toolName === "find" || toolName === "ls"
+				? `You have already read this exact target multiple times without modifying any workspace files. Stop re-reading the same lines: inspect a different \`offset\`/\`limit\` or file, run \`verify_probe\`, or apply your \`edit\`.`
+				: toolName === "edit" || toolName === "write"
+					? `Do not re-issue the identical \`${toolName}\` call repeatedly. Read the target lines on disk via \`read\` or \`git diff HEAD\` to confirm current file contents before constructing a fresh edit.`
+					: `Workspace state has not changed since the previous identical \`${toolName}\` call. Apply an edit or run a different diagnostic command instead of repeating the same call.`;
+		const countDesc = hitConsecutiveLimit
+			? `${state.consecutiveDuplicateCalls} consecutive times`
+			: `${windowReadOnlyCount} times within the last ${state.recentReadOnlyCallSigs.length} read-only calls`;
+		return {
+			block: true,
+			reason: `[Duplicate Tool-Call Circuit Breaker] Blocked \`${toolName}\` invoked ${countDesc} with identical arguments and no intervening workspace change. ${guidance}`,
+			consecutiveCount: state.consecutiveDuplicateCalls,
+			windowReadOnlyCount,
+		};
+	}
+
+	if (state.consecutiveDuplicateCalls === 2) {
+		return {
+			block: false,
+			warnOnSecondDuplicate:
+				`[Duplicate Call Notice] You just invoked \`${toolName}\` twice consecutively with identical arguments. ` +
+				`A third identical call without an intervening change will be blocked — advance to a different range/file, \`verify_probe\`, or \`edit\`.`,
+			consecutiveCount: 2,
+			windowReadOnlyCount,
+		};
+	}
+
+	return {
+		block: false,
+		consecutiveCount: state.consecutiveDuplicateCalls,
+		windowReadOnlyCount,
+	};
+}
+
+export function evaluateConsecutiveEditFailure(
+	consecutiveEditErrorsByFile: Map<string, number>,
+	relPath: string,
+	isError: boolean,
+): string | null {
+	if (!relPath) return null;
+	if (!isError) {
+		consecutiveEditErrorsByFile.delete(relPath);
+		return null;
+	}
+	const count = (consecutiveEditErrorsByFile.get(relPath) ?? 0) + 1;
+	consecutiveEditErrorsByFile.set(relPath, count);
+	if (count < 2) return null;
+	return (
+		`[Edit Match Recovery] ${count} consecutive \`edit\` attempts on \`${relPath}\` failed to match. ` +
+		`Do NOT guess whitespace or surrounding lines from memory — call \`read(path="${relPath}", offset=..., limit=...)\` or \`code_slice\` to inspect exact current lines on disk before retrying \`edit\`.`
+	);
+}
+
+export function consumePostCompactionSpecAnchor(
+	state: { activeUserPrompt: string; pendingPostCompactionSpecRestore: boolean },
+	maxChars = 12000,
+): string | null {
+	if (!state.pendingPostCompactionSpecRestore) return null;
+	state.pendingPostCompactionSpecRestore = false;
+	const prompt = state.activeUserPrompt.trim();
+	if (!prompt) return null;
+	const clipped = prompt.length > maxChars ? `${prompt.slice(0, maxChars)}\n...[truncated]` : prompt;
+	return (
+		`[Post-Compaction Specification Anchor] Conversation history was compacted. ` +
+		`Keep the verbatim original task specification below in view so no subtle requirement clause, edge case, or backward-compatibility rule is lost:\n` +
+		`${clipped}`
 	);
 }
 
@@ -1273,6 +1543,7 @@ export function buildCodeReviewPrompts(
 		`2. Missed parallel / twin codepaths: inspect the Cross-Repo Parallel Touchpoints and sibling files for any untouched twin implementation that also needs the fix — including synchronous vs asynchronous counterparts, delegating/composition wrappers, metadata/type projections, sibling backends/adapters/implementations, and public barrel/type exports.\n` +
 		`3. Shallow-vs-deep copy aliasing (\`dict(x)\` / \`{...x}\` / \`slice()\` leaving nested arrays/lists/dicts/Maps/Sets shared) and cross-file caller/callee or TypeScript generic signature mismatches.\n` +
 		`4. Pre-existing HEAD test integrity: if the manifest warns that pre-existing tracked \`HEAD\` test assertions were altered/removed, verify whether production code broke an existing contract that pristine \`HEAD\` tests expect.\n` +
+		`Before emitting your final VERDICT, write a compact numbered specification-clause checklist (\`[C1]\`, \`[C2]\`, ...) mapping every distinct requirement, option/flag interaction, edge case, and error/fallback rule in the Problem / Specification to the exact \`file:line\` that enforces it (or \`MISSING / MISMATCH\` if absent or divergent).\n` +
 		`STRICT ANTI-HALLUCINATION RULE: Do NOT invent style nits or extra requirements not stated or implied by the specification and existing codebase contracts. Only output \`VERDICT: DEFECT_FOUND\` if you can cite an unimplemented specification clause, an untouched parallel codepath, or construct a concrete input + line-level failure trace.\n` +
 		`End with EITHER:\n\`VERDICT: VERIFIED\`\nOR:\n\`VERDICT: DEFECT_FOUND\`\n\`WITNESS: <missing spec clause / untouched parallel file:symbol / concrete input + line-level failure trace>\``;
 
@@ -1349,6 +1620,12 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		editsSinceLastAudit: 0,
 		thrashWarningCount: 0,
 		warnedMutatedTestFiles: new Set<string>(),
+		lastToolCallSig: "",
+		consecutiveDuplicateCalls: 0,
+		recentReadOnlyCallSigs: [],
+		lastDuplicateNotice: null,
+		consecutiveEditErrorsByFile: new Map<string, number>(),
+		pendingPostCompactionSpecRestore: false,
 	};
 
 	pi.registerFlag("no-qwen-boost", {
@@ -1363,13 +1640,14 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	};
 
 	// -------------------------------------------------------------------------
-	// 1. Reasoning Output-Budget & Coding Temperature Guard (100% cache-safe)
+	// 1. Reasoning Output-Budget, Context-Headroom & Temperature Guard (cache-safe)
 	// -------------------------------------------------------------------------
 	pi.on("before_provider_request", (event, ctx) => {
 		if (!isBoostEnabled() || (!config.tokenGuard && !config.tempGuard)) return undefined;
 		if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) {
 			return undefined;
 		}
+		const usageTokens = ctx.getContextUsage?.()?.tokens ?? null;
 		return applyProviderRequestGuards(
 			event.payload as Record<string, unknown>,
 			ctx.model,
@@ -1379,23 +1657,35 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				tempGuard: config.tempGuard,
 				codingTemperature: config.codingTemperature,
 				forceAllModels: config.forceAllModels,
+				contextTokens: usageTokens,
 			},
 		);
 	});
 
 	// -------------------------------------------------------------------------
-	// 2. Runaway `bash` Timeout & Child-Worker Pool Memory Guard
+	// 2. Duplicate Tool-Call Breaker, Runaway `bash` Timeout & Memory Guard
 	// -------------------------------------------------------------------------
-	pi.on("tool_call", (event) => {
-		if (!isBoostEnabled() || !config.bashGuard) return undefined;
-		if (event.toolName === "bash" && event.input && typeof event.input === "object") {
+	pi.on("tool_call", (event, ctx) => {
+		if (!isBoostEnabled()) return undefined;
+		if (!event.parentToolCallId && config.verifyGuard) {
+			const dupCheck = evaluateDuplicateToolCallGuard(runState, event.toolName, event.input, ctx.cwd);
+			if (dupCheck.block) {
+				runState.lastDuplicateNotice = null;
+				return {
+					block: true,
+					reason: dupCheck.reason,
+				};
+			}
+			runState.lastDuplicateNotice = dupCheck.warnOnSecondDuplicate ?? null;
+		}
+		if (config.bashGuard && event.toolName === "bash" && event.input && typeof event.input === "object") {
 			sanitizeBashToolInput(event.input as { command: string; timeout?: number });
 		}
 		return undefined;
 	});
 
 	// -------------------------------------------------------------------------
-	// 3. Cache-Safe Reasoning & Verification Guidelines + User Prompt Capture
+	// 3. Cache-Safe Reasoning & Verification Guidelines + Compaction Anchor
 	// -------------------------------------------------------------------------
 	pi.on("before_agent_start", (event) => {
 		if (event.messageType === "user" && typeof event.prompt === "string" && event.prompt.trim()) {
@@ -1407,6 +1697,13 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			if (!guidelines.includes(bullet)) {
 				guidelines.push(bullet);
 			}
+		}
+	});
+
+	pi.on("session_compact", () => {
+		if (!isBoostEnabled()) return;
+		if (runState.activeUserPrompt.trim()) {
+			runState.pendingPostCompactionSpecRestore = true;
 		}
 	});
 
@@ -1430,25 +1727,44 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		runState.editsSinceLastAudit = 0;
 		runState.thrashWarningCount = 0;
 		runState.warnedMutatedTestFiles.clear();
+		runState.lastToolCallSig = "";
+		runState.consecutiveDuplicateCalls = 0;
+		runState.recentReadOnlyCallSigs.length = 0;
+		runState.lastDuplicateNotice = null;
+		runState.consecutiveEditErrorsByFile.clear();
+		runState.pendingPostCompactionSpecRestore = false;
 	});
 
 	pi.on("tool_result", (event, ctx) => {
-		if (!isBoostEnabled()) return undefined;
+		if (!isBoostEnabled() || event.parentToolCallId) return undefined;
+
+		const trailingNotices: string[] = [];
+		if (runState.lastDuplicateNotice) {
+			trailingNotices.push(runState.lastDuplicateNotice);
+			runState.lastDuplicateNotice = null;
+		}
+		const compactionAnchor = consumePostCompactionSpecAnchor(runState);
+		if (compactionAnchor) {
+			trailingNotices.push(compactionAnchor);
+		}
+
+		const rawPath = typeof event.input?.path === "string" ? event.input.path.trim() : "";
+		const normRel = rawPath ? path.relative(ctx.cwd, path.resolve(ctx.cwd, rawPath)) || rawPath : "";
 
 		if (event.toolName === "code_slice" && !event.isError) {
 			runState.codeSliceUsed = true;
-			return undefined;
+			if (normRel) runState.consecutiveEditErrorsByFile.delete(normRel);
 		}
 
 		// Surface a lightweight outline/slice hint when `read` truncates a large source file
-		if (
-			event.toolName === "read" &&
-			!event.isError &&
-			!runState.codeSliceUsed &&
-			runState.readOutlineHintsShown < 2
-		) {
-			const readPath = typeof event.input?.path === "string" ? event.input.path.trim() : "";
-			if (readPath && /\.(?:py|ts|tsx|js|mjs|cjs|rs|go|java|c|cpp)$/i.test(readPath)) {
+		if (event.toolName === "read" && !event.isError) {
+			if (normRel) runState.consecutiveEditErrorsByFile.delete(normRel);
+			if (
+				!runState.codeSliceUsed &&
+				runState.readOutlineHintsShown < 2 &&
+				rawPath &&
+				/\.(?:py|ts|tsx|js|mjs|cjs|rs|go|java|c|cpp)$/i.test(rawPath)
+			) {
 				const firstText = event.content?.find((b) => b.type === "text");
 				if (
 					firstText &&
@@ -1456,18 +1772,9 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					/(?:Use offset=|lines remaining|truncated)/i.test(firstText.text)
 				) {
 					runState.readOutlineHintsShown += 1;
-					return {
-						content: event.content.map((blk) =>
-							blk === firstText
-								? {
-										...blk,
-										text:
-											`${blk.text}\n\n` +
-											`[Large File Tip] Use \`code_slice(path="${readPath}", outline=true)\` for a full class/method line map, or \`code_slice(symbols=[...], path="${readPath}")\` to extract complete method bodies + enclosing class state + callers in one turn.`,
-									}
-								: blk,
-						),
-					};
+					trailingNotices.push(
+						`[Large File Tip] Use \`code_slice(path="${rawPath}", outline=true)\` for a full class/method line map, or \`code_slice(symbols=[...], path="${rawPath}")\` to extract complete method bodies + enclosing class state + callers in one turn.`,
+					);
 				}
 			}
 		}
@@ -1480,127 +1787,118 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				firstText.type === "text" &&
 				/(?:timed?\s*out|timeout:\d+)/i.test(firstText.text)
 			) {
-				return {
-					content: event.content.map((blk) =>
-						blk === firstText
-							? {
-									...blk,
-									text:
-										`${blk.text}\n\n` +
-										`[Bash Timeout Diagnostic] Command exceeded its per-command timeout — typically caused by a non-advancing parser/stream loop, infinite generator, or blocking wait. Reproduce on a tiny input with \`verify_probe\` (20s cap) to locate and fix the non-terminating loop.`,
-								}
-							: blk,
-					),
-				};
-			}
-		}
-
-		if (!config.verifyGuard) return undefined;
-
-		if (!event.isError && (event.toolName === "edit" || event.toolName === "write")) {
-			const rawPath = typeof event.input?.path === "string" ? event.input.path.trim() : "";
-			if (rawPath && !DOC_ONLY_FILE_RE.test(rawPath) && !LOCK_OR_GENERATED_FILE_RE.test(rawPath)) {
-				const normRel = path.relative(ctx.cwd, path.resolve(ctx.cwd, rawPath)) || rawPath;
-				runState.dirtyCodeFiles.add(rawPath);
-				runState.verifiedSinceLastEdit = false;
-
-				const fileEditCount = (runState.editCountsByFile.get(normRel) ?? 0) + 1;
-				runState.editCountsByFile.set(normRel, fileEditCount);
-				runState.editsSinceLastAudit += 1;
-
-				const notices: string[] = [];
-
-				if (!TEST_FILE_PATH_RE.test(normRel)) {
-					if (runState.repoTestRunSeen) {
-						runState.repoTestsPassedSinceLastEdit = false;
-						runState.broadRepoTestsPassedSinceLastEdit = false;
-					}
-					if (runState.adversarialCheckCount >= 1 && runState.repoTestRunSeen) {
-						runState.postAdversarialEditPendingRetest = true;
-					}
-					if (/\.(?:ts|tsx|mts|cts)$/i.test(normRel) && fs.existsSync(path.join(ctx.cwd, "tsconfig.json"))) {
-						runState.tsTypecheckPending = true;
-					}
-				} else if (!runState.warnedMutatedTestFiles.has(normRel)) {
-					const mutated = inspectModifiedHeadTests(ctx.cwd).find((m) => m.relPath === normRel);
-					if (mutated) {
-						runState.warnedMutatedTestFiles.add(normRel);
-						const sample = mutated.removedLines[0]?.slice(0, 120) ?? "";
-						notices.push(
-							`[Pre-Existing Test Modification Warning] Your edit modified or removed existing lines in tracked HEAD test file \`${normRel}\`${sample ? ` (e.g. \`${sample}\`)` : ""}. ` +
-								`External CI and regression suites evaluate against pristine \`HEAD\` tests: NEVER weaken or rewrite existing \`HEAD\` test assertions to accommodate a breaking signature/return/message change unless the user specification explicitly requires changing that existing behavior.`,
-						);
-					}
-				}
-
-				const thrashMsg = evaluateEditThrash(
-					normRel,
-					fileEditCount,
-					runState.editsSinceLastAudit,
-					runState.thrashWarningCount,
+				trailingNotices.push(
+					`[Bash Timeout Diagnostic] Command exceeded its per-command timeout — typically caused by a non-advancing parser/stream loop, infinite generator, or blocking wait. Reproduce on a tiny input with \`verify_probe\` (20s cap) to locate and fix the non-terminating loop.`,
 				);
-				if (thrashMsg) {
-					runState.thrashWarningCount += 1;
-					notices.push(thrashMsg);
-				}
-
-				if (notices.length > 0) {
-					const firstText = event.content?.find((b) => b.type === "text");
-					if (firstText && firstText.type === "text") {
-						return {
-							content: event.content.map((blk) =>
-								blk === firstText ? { ...blk, text: `${blk.text}\n\n${notices.join("\n\n")}` } : blk,
-							),
-						};
-					}
-				}
 			}
-			return undefined;
 		}
 
-		if (event.toolName === "verify_probe" && !event.isError) {
-			const details = event.details as
-				| { exitCode?: number | null; hasNegativeCoverage?: boolean; typecheckClean?: boolean }
-				| undefined;
-			if (details?.exitCode === 0) {
-				runState.verifiedSinceLastEdit = true;
-				if (details.hasNegativeCoverage) {
-					runState.negativeProbeVerified = true;
+		if (config.verifyGuard && event.toolName === "edit" && event.isError && normRel) {
+			const editErrMsg = evaluateConsecutiveEditFailure(runState.consecutiveEditErrorsByFile, normRel, true);
+			if (editErrMsg) {
+				trailingNotices.push(editErrMsg);
+			}
+		}
+
+		if (config.verifyGuard) {
+			if (!event.isError && (event.toolName === "edit" || event.toolName === "write")) {
+				if (normRel) runState.consecutiveEditErrorsByFile.delete(normRel);
+				if (rawPath && !DOC_ONLY_FILE_RE.test(rawPath) && !LOCK_OR_GENERATED_FILE_RE.test(rawPath)) {
+					runState.dirtyCodeFiles.add(rawPath);
+					runState.verifiedSinceLastEdit = false;
+
+					const fileEditCount = (runState.editCountsByFile.get(normRel) ?? 0) + 1;
+					runState.editCountsByFile.set(normRel, fileEditCount);
+					runState.editsSinceLastAudit += 1;
+
+					if (!TEST_FILE_PATH_RE.test(normRel)) {
+						if (runState.repoTestRunSeen) {
+							runState.repoTestsPassedSinceLastEdit = false;
+							runState.broadRepoTestsPassedSinceLastEdit = false;
+						}
+						if (runState.adversarialCheckCount >= 1 && runState.repoTestRunSeen) {
+							runState.postAdversarialEditPendingRetest = true;
+						}
+						if (/\.(?:ts|tsx|mts|cts)$/i.test(normRel) && fs.existsSync(path.join(ctx.cwd, "tsconfig.json"))) {
+							runState.tsTypecheckPending = true;
+						}
+					} else if (!runState.warnedMutatedTestFiles.has(normRel)) {
+						const mutated = inspectModifiedHeadTests(ctx.cwd).find((m) => m.relPath === normRel);
+						if (mutated) {
+							runState.warnedMutatedTestFiles.add(normRel);
+							const sample = mutated.removedLines[0]?.slice(0, 120) ?? "";
+							trailingNotices.push(
+								`[Pre-Existing Test Modification Warning] Your edit modified or removed existing lines in tracked HEAD test file \`${normRel}\`${sample ? ` (e.g. \`${sample}\`)` : ""}. ` +
+									`External CI and regression suites evaluate against pristine \`HEAD\` tests: NEVER weaken or rewrite existing \`HEAD\` test assertions to accommodate a breaking signature/return/message change unless the user specification explicitly requires changing that existing behavior.`,
+							);
+						}
+					}
+
+					const thrashMsg = evaluateEditThrash(
+						normRel,
+						fileEditCount,
+						runState.editsSinceLastAudit,
+						runState.thrashWarningCount,
+					);
+					if (thrashMsg) {
+						runState.thrashWarningCount += 1;
+						trailingNotices.push(thrashMsg);
+					}
 				}
-				if (details.typecheckClean) {
+			} else if (event.toolName === "verify_probe" && !event.isError) {
+				const details = event.details as
+					| { exitCode?: number | null; hasNegativeCoverage?: boolean; typecheckClean?: boolean }
+					| undefined;
+				if (details?.exitCode === 0) {
+					runState.verifiedSinceLastEdit = true;
+					if (details.hasNegativeCoverage) {
+						runState.negativeProbeVerified = true;
+					}
+					if (details.typecheckClean) {
+						runState.tsTypecheckPending = false;
+					}
+				}
+			} else if (event.toolName === "adversarial_check" && !event.isError) {
+				const details = event.details as { mode?: string } | undefined;
+				if (details?.mode === "code_review" || runState.dirtyCodeFiles.size > 0) {
+					runState.adversarialCheckCount += 1;
+					runState.editsSinceLastAudit = 0;
+					runState.editCountsByFile.clear();
+				}
+			} else if (event.toolName === "bash" && !event.isError) {
+				const cmd = typeof event.input?.command === "string" ? event.input.command : "";
+				if (isVerificationBashCommand(cmd)) {
+					runState.verifiedSinceLastEdit = true;
+				}
+				if (isRepoTestSuiteCommand(cmd)) {
+					runState.repoTestRunSeen = true;
+					runState.repoTestsPassedSinceLastEdit = true;
+					runState.postAdversarialEditPendingRetest = false;
+					if (isBroadRepoTestCommand(cmd)) {
+						runState.broadRepoTestsPassedSinceLastEdit = true;
+					}
+				}
+				if (isTsTypecheckCommand(cmd)) {
 					runState.tsTypecheckPending = false;
 				}
 			}
-			return undefined;
 		}
 
-		if (event.toolName === "adversarial_check" && !event.isError) {
-			const details = event.details as { mode?: string } | undefined;
-			if (details?.mode === "code_review" || runState.dirtyCodeFiles.size > 0) {
-				runState.adversarialCheckCount += 1;
-				runState.editsSinceLastAudit = 0;
-				runState.editCountsByFile.clear();
-			}
-			return undefined;
+		if (trailingNotices.length > 0) {
+			const suffix = trailingNotices.join("\n\n");
+			const firstText = event.content?.find((b) => b.type === "text");
+			const updatedContent =
+				firstText && firstText.type === "text"
+					? event.content.map((blk) =>
+							blk === firstText ? { ...blk, text: `${blk.text}\n\n${suffix}` } : blk,
+						)
+					: [...(event.content ?? []), { type: "text" as const, text: suffix }];
+			return {
+				content: updatedContent,
+				...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}),
+			};
 		}
 
-		if (event.toolName === "bash" && !event.isError) {
-			const cmd = typeof event.input?.command === "string" ? event.input.command : "";
-			if (isVerificationBashCommand(cmd)) {
-				runState.verifiedSinceLastEdit = true;
-			}
-			if (isRepoTestSuiteCommand(cmd)) {
-				runState.repoTestRunSeen = true;
-				runState.repoTestsPassedSinceLastEdit = true;
-				runState.postAdversarialEditPendingRetest = false;
-				if (isBroadRepoTestCommand(cmd)) {
-					runState.broadRepoTestsPassedSinceLastEdit = true;
-				}
-			}
-			if (isTsTypecheckCommand(cmd)) {
-				runState.tsTypecheckPending = false;
-			}
-		}
 		return undefined;
 	});
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.2
+
+- **Duplicate & Ping-Pong Tool-Call Circuit Breaker (`evaluateDuplicateToolCallGuard`, `evaluateConsecutiveEditFailure`)**:
+  - Canonicalizes tool-call arguments (normalizing relative file paths and key ordering) and intercepts 3+ consecutive identical `(toolName, args)` invocations — as well as 4+ identical read-only invocations inside an 8-call sliding window without intervening workspace edits — returning an actionable `ToolCallEventResult` block (`{ block: true }`) before thousands of duplicate turns can spin.
+  - Emits an early notice on the 2nd consecutive identical call and appends `[Edit Match Recovery]` guidance when 2+ consecutive `edit` calls on the same file fail to match without an intervening `read`/`code_slice`.
+- **Context-Window Headroom Clamp & Multi-Turn `xhigh` Tool-Loop Pacing (`applyProviderRequestGuards`, `computeTargetMaxTokens`, `estimatePayloadPromptTokens`)**:
+  - Dynamically clamps `max_tokens` / `max_completion_tokens` against remaining context-window headroom (`contextWindow - promptTokens - 2048`, `8192` floor) so strict OpenAI-compatible engines never reject 75%-full sessions with HTTP `400` (`prompt + max_tokens > contextWindow`) and force premature mid-task context compaction while tens of thousands of KV tokens remain free.
+  - Preserves full `49,152` `max_tokens` under `xhigh` on single-turn reasoning and initial Turn 0/1 architectural planning, then paces iterative tool-loop turns (`toolResultCount >= 2`) at `32,768` (keeping `reasoning_effort: "xhigh"`; overridable via `QWEN_BOOST_XHIGH_UNBOUNDED=1`) to prevent single-turn 35k-token monologues from starving multi-turn iteration.
+- **Post-Compaction Specification Re-Anchoring & Clause-to-Line Completeness Checklist (`consumePostCompactionSpecAnchor`, `session_compact`, `buildCodeReviewPrompts`)**:
+  - Listens for `session_compact` and re-attaches the verbatim original user specification once to the next post-compaction `tool_result` (100% KV-prefix-cache-safe on all subsequent turns) so subtle edge-case clauses are never lost to summarization.
+  - Requires `completeness-verifier` in `adversarial_check(mode="code_review")` to emit a numbered specification-clause checklist (`[C1]`, `[C2]`, ...) mapped to `file:line` (or `MISSING / MISMATCH`) before deciding `VERDICT`.
+
 ## 0.6.1
 
 - **Domain-Neutral Prompt Hygiene & `xhigh` Token-Budget Guard Fix (`extensions/qwen4-boost.ts`, `skills/qwen4-general/SKILL.md`)**:

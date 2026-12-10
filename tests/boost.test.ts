@@ -9,8 +9,14 @@ import {
 	applyProviderRequestGuards,
 	buildAuthoritativeSpecification,
 	buildCodeReviewPrompts,
+	canonicalizeToolCallSignature,
 	collectWorkspaceCodeSnapshot,
 	computeTargetMaxTokens,
+	consumePostCompactionSpecAnchor,
+	countPayloadToolResults,
+	estimatePayloadPromptTokens,
+	evaluateConsecutiveEditFailure,
+	evaluateDuplicateToolCallGuard,
 	evaluateEditThrash,
 	evaluateSettlementGate,
 	inspectModifiedHeadTests,
@@ -20,6 +26,7 @@ import {
 	isVerificationBashCommand,
 	sanitizeBashToolInput,
 	shouldApplyTokenGuard,
+	type DuplicateCallGuardState,
 } from "../extensions/qwen4-boost.ts";
 import { runEphemeralProbe } from "../src/probe-runner.ts";
 import { outlineFile, parseSymbolQuery, sliceSymbol, sliceSymbols } from "../src/slice-engine.ts";
@@ -941,5 +948,182 @@ describe("v0.6 strict-tsconfig probe isolation, temperature guard, HEAD test-tam
 		const msg2 = evaluateEditThrash("src/index.ts", 18, 20, 1);
 		assert.ok(msg2);
 		assert.equal(evaluateEditThrash("src/index.ts", 30, 50, 2), null);
+	});
+
+	it("blocks 3-strike consecutive duplicate tool calls and read-only ping-pong loops while resetting after workspace mutations", () => {
+		const cwd = "/tmp/workspace";
+		// Canonical signature normalizes relative `./` paths, key order, and bash timeout fields
+		assert.equal(
+			canonicalizeToolCallSignature("read", { limit: 100, offset: 1, path: "./src/stream.ts" }, cwd),
+			canonicalizeToolCallSignature("read", { path: "src/stream.ts", offset: 1, limit: 100 }, cwd),
+		);
+		assert.equal(
+			canonicalizeToolCallSignature("bash", { command: "git status ", timeout: 90 }, cwd),
+			canonicalizeToolCallSignature("bash", { command: "git status" }, cwd),
+		);
+
+		const state: DuplicateCallGuardState = {
+			lastToolCallSig: "",
+			consecutiveDuplicateCalls: 0,
+			recentReadOnlyCallSigs: [],
+		};
+
+		// Strike 1: allowed silently
+		const s1 = evaluateDuplicateToolCallGuard(state, "read", { path: "./src/stream.ts", offset: 1, limit: 80 }, cwd);
+		assert.equal(s1.block, false);
+		assert.equal(s1.warnOnSecondDuplicate, undefined);
+
+		// Strike 2: allowed with early duplicate warning
+		const s2 = evaluateDuplicateToolCallGuard(state, "read", { limit: 80, offset: 1, path: "src/stream.ts" }, cwd);
+		assert.equal(s2.block, false);
+		assert.match(s2.warnOnSecondDuplicate ?? "", /\[Duplicate Call Notice\]/);
+
+		// Strike 3: blocked immediately before thousands of identical turns can spin!
+		const s3 = evaluateDuplicateToolCallGuard(state, "read", { path: "src/stream.ts", offset: 1, limit: 80 }, cwd);
+		assert.equal(s3.block, true);
+		assert.match(s3.reason ?? "", /\[Duplicate Tool-Call Circuit Breaker\]/);
+
+		// An intervening `edit` resets the read-only ping-pong window so re-reading after an edit is completely allowed
+		const afterEdit = evaluateDuplicateToolCallGuard(
+			state,
+			"edit",
+			{ path: "src/stream.ts", oldText: "a", newText: "b" },
+			cwd,
+		);
+		assert.equal(afterEdit.block, false);
+		assert.equal(state.recentReadOnlyCallSigs.length, 0);
+
+		const postEditRead = evaluateDuplicateToolCallGuard(
+			state,
+			"read",
+			{ path: "src/stream.ts", offset: 1, limit: 80 },
+			cwd,
+		);
+		assert.equal(postEditRead.block, false);
+
+		// Alternating A -> B -> A -> B -> A -> B -> A read-only ping-pong loop without any edits gets blocked on 4th A!
+		for (let round = 0; round < 2; round++) {
+			assert.equal(
+				evaluateDuplicateToolCallGuard(state, "read", { path: "src/other.ts", offset: 1, limit: 50 }, cwd).block,
+				false,
+			);
+			assert.equal(
+				evaluateDuplicateToolCallGuard(state, "read", { path: "src/stream.ts", offset: 1, limit: 80 }, cwd).block,
+				false,
+			);
+		}
+		assert.equal(
+			evaluateDuplicateToolCallGuard(state, "read", { path: "src/other.ts", offset: 1, limit: 50 }, cwd).block,
+			false,
+		);
+		const fourthPingPong = evaluateDuplicateToolCallGuard(
+			state,
+			"read",
+			{ path: "src/stream.ts", offset: 1, limit: 80 },
+			cwd,
+		);
+		assert.equal(fourthPingPong.block, true);
+		assert.match(fourthPingPong.reason ?? "", /read-only calls/);
+	});
+
+	it("emits consecutive failed-edit recovery hints and clears on clean edit", () => {
+		const errMap = new Map<string, number>();
+		assert.equal(evaluateConsecutiveEditFailure(errMap, "src/parser.ts", true), null);
+		const secondFail = evaluateConsecutiveEditFailure(errMap, "src/parser.ts", true);
+		assert.ok(secondFail);
+		assert.match(secondFail, /\[Edit Match Recovery\]/);
+		// Successful edit clears error streak
+		assert.equal(evaluateConsecutiveEditFailure(errMap, "src/parser.ts", false), null);
+		assert.equal(errMap.has("src/parser.ts"), false);
+	});
+
+	it("paces multi-turn xhigh tool loops at 32k while preserving 49k initial reasoning and clamping context-window headroom", () => {
+		const basaltModel = {
+			id: "qwen4-35b",
+			name: "Qwen4-35B-A3B",
+			api: "openai-completions",
+			provider: "basalt",
+			baseUrl: "http://127.0.0.1:18125/v1",
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			reasoning: true,
+			contextWindow: 196608,
+			maxTokens: 16384,
+		} as any;
+
+		// Turn 0 / Turn 1 (0 or 1 tool results): full 49,152 max_tokens under xhigh
+		const turn0Payload = {
+			max_tokens: 16384,
+			reasoning_effort: "high",
+			messages: [{ role: "user", content: "Prove this combinatorial identity." }],
+		};
+		assert.equal(countPayloadToolResults(turn0Payload), 0);
+		const g0 = applyProviderRequestGuards(turn0Payload, basaltModel, "xhigh");
+		assert.ok(g0);
+		assert.equal(g0.max_tokens, 49152);
+		assert.equal(g0.reasoning_effort, "xhigh");
+
+		// Turn 2+ (2+ tool results in interactive coding loop): paces max_tokens to 32,768 while keeping reasoning_effort: "xhigh"
+		const turn3Payload = {
+			max_tokens: 16384,
+			reasoning_effort: "high",
+			messages: [
+				{ role: "user", content: "Fix bug" },
+				{ role: "assistant", content: "" },
+				{ role: "tool", content: "file A" },
+				{ role: "assistant", content: "" },
+				{ role: "tool", content: "file B" },
+			],
+		};
+		assert.equal(countPayloadToolResults(turn3Payload), 2);
+		const g3 = applyProviderRequestGuards(turn3Payload, basaltModel, "xhigh");
+		assert.ok(g3);
+		assert.equal(g3.max_tokens, 32768);
+		assert.equal(g3.reasoning_effort, "xhigh");
+
+		// Unbounded override restores 49,152 even on multi-turn tool loops
+		const g3Unbounded = applyProviderRequestGuards(turn3Payload, basaltModel, "xhigh", {
+			unboundedXHigh: true,
+		});
+		assert.ok(g3Unbounded);
+		assert.equal(g3Unbounded.max_tokens, 49152);
+
+		// Context-window headroom clamp: at 148,196 prompt tokens on 196,608 window, 49,152 would overflow HTTP 400!
+		// Clamps cleanly to 196,608 - 148,196 - 2,048 = 46,364 instead of crashing at 75% context.
+		const highContextPayload = {
+			max_tokens: 49152,
+			reasoning_effort: "xhigh",
+			messages: [{ role: "user", content: "Long session" }],
+		};
+		const gHeadroom = applyProviderRequestGuards(highContextPayload, basaltModel, "xhigh", {
+			contextTokens: 148196,
+		});
+		assert.ok(gHeadroom);
+		assert.equal(gHeadroom.max_tokens, 196608 - 148196 - 2048);
+
+		// Respects 8,192 floor when prompt approaches >95% of context window
+		const nearFull = applyProviderRequestGuards(highContextPayload, basaltModel, "xhigh", {
+			contextTokens: 192000,
+		});
+		assert.ok(nearFull);
+		assert.equal(nearFull.max_tokens, 8192);
+		assert.ok(estimatePayloadPromptTokens(turn3Payload) > 0);
+	});
+
+	it("restores verbatim specification once after session compaction and enforces numbered clause checklist in Branch 1", () => {
+		const state = {
+			activeUserPrompt: "1. Support option alpha.\n2. Preserve legacy beta default when alpha is omitted.",
+			pendingPostCompactionSpecRestore: true,
+		};
+		const anchor1 = consumePostCompactionSpecAnchor(state);
+		assert.ok(anchor1);
+		assert.match(anchor1, /\[Post-Compaction Specification Anchor\]/);
+		assert.match(anchor1, /Preserve legacy beta default/);
+		assert.equal(state.pendingPostCompactionSpecRestore, false);
+		// Fires only once per compaction so subsequent turns enjoy 100% KV cache hits
+		assert.equal(consumePostCompactionSpecAnchor(state), null);
+
+		const prompts = buildCodeReviewPrompts(state.activeUserPrompt, "", "Candidate fix");
+		assert.match(prompts.branch1User, /numbered specification-clause checklist \(`\[C1\]`, `\[C2\]`/);
 	});
 });
