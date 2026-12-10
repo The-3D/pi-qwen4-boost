@@ -10,30 +10,33 @@ Follow this workflow whenever solving non-trivial mathematical/logical reasoning
 ## 1. Pin Contracts, Types & Boundary Invariants Up Front
 
 Before writing a formula or editing code, enumerate:
-- **Exact domain & boundary values**: `0`, `1`, `-1`, empty inputs, singletons, ties/duplicates, `<` vs `<=` half-open/closed boundaries.
+- **Exact domain & boundary values**: `0`, `1`, `-1`, empty inputs, singletons, ties/duplicates, `<` vs `<=` half-open/closed boundaries, and guaranteed loop/buffer progress on partial or malformed stream chunks.
 - **Language type-system traps**:
   - Python: `isinstance(True, int)` is `True` (`True == 1`, `True > 0`, `1 in [True]` unless `bool` is explicitly separated from `int`/`float`), falsy `0`/`""`/`[]` vs `None`, mutable defaults.
-  - TypeScript/JavaScript: `NaN`, `-0`, `URIError` on malformed percent-escapes, microtask/promise race ordering when state is invalidated mid-flight.
+  - TypeScript/JavaScript: `NaN`, `-0`, `URIError` on malformed percent-escapes, microtask/promise race ordering when state is invalidated mid-flight, AND compile-time generic/overload inference (`tsc --noEmit`).
 - **Deep mutation & aliasing isolation**: Shallow copies (`dict(x)`, `list(x)`, `{ ...x }`, `arr.slice()`) share nested lists/dicts/Maps/Sets/Dates—use recursive deep cloning whenever caller inputs or cached/upstream outputs could be mutated in place.
+- **Legacy backward-compatibility (`P2P` invariant)**: When new options, directives, or syntax are omitted, disabled, or use legacy formats, pre-existing behavior MUST remain 100% unchanged.
 - **Symmetry discipline**: Never divide by `2` "by symmetry" unless you verify an explicit bijection that preserves every constraint *and* reverses the target inequality.
 
-## 2. Slice Symbols & Callers Before Editing (`code_slice`)
+## 2. Outline & Batch-Slice Before Editing (`code_slice`)
 
-In multi-file repositories:
-- Use `code_slice` to inspect target functions/methods alongside enclosing class state and cross-workspace upstream call sites.
+In multi-file or large-file (>300-line) repositories:
+- Call `code_slice(path="...", outline=true)` to map every class, method, function, and line span in a large file instead of issuing dozens of `grep`/`sed` shell commands.
+- Call `code_slice(symbols=["ClassA.foo", "ClassB.bar"])` to inspect multiple symbol bodies together with their enclosing class state and cross-workspace upstream call sites in a single turn.
 - Never change a helper's return shape or exception behavior without checking how callers in other files handle its return value or thrown errors.
 
-## 3. Probe Negative, Rejection & Conflict Paths (`verify_probe`)
+## 3. Probe Negative, Conflict, Type-Level & Differential Paths (`verify_probe`)
 
-- Use `verify_probe` (`python` or `node` — which natively executes TypeScript `.ts` syntax and relative `./src/...` imports from the workspace root and auto-deletes its temporary runner file!) instead of creating untracked scratch test files inside the repository.
-- **Never stop at happy-path examples.** Every code-verification probe MUST exercise adversarial & negative cases alongside positive cases:
+- Use `verify_probe` (`python` or `node` — which natively executes TypeScript `.ts`/`.tsx`, extensionless `./src/...` imports, and `tsconfig.json` `paths`, and auto-deletes its temporary runner file!) instead of creating untracked scratch test files inside the repository.
+- In TypeScript repositories, pass `checkTypes: true` to `verify_probe(runtime="node", checkTypes=true, ...)` (supports `@ts-expect-error`) to verify compile-time generic inference and overload signatures alongside runtime behavior.
+- **Never stop at happy-path examples.** Every code-verification probe MUST exercise adversarial & backward-compatibility cases:
   1. **Invalid / malformed / corrupt inputs**: verify exact expected exception classes, status codes, or error results (`try/except`, `pytest.raises`, `assert.throws`, `.rejects`).
   2. **Precedence, override & collision rules**: verify what happens when explicit user definitions, custom handlers/routes, existing fields/keys, or subclass overrides collide with implicit/default/flattened/derived behavior.
-  3. **Opt-out / disabled flags**: explicitly test options set to `false`/`False`/`None`/`undefined` to verify disabled metadata/fields/headers do not leak.
-  4. **Degenerate & mutation boundaries**: empty inputs (`""`, `[]`, `{}`), `null`/`None`/`undefined`, falsy `0`/`False`, multi-chunk stream splits mid-token, and deep-copy/mutation isolation.
+  3. **Opt-out / disabled flags & legacy defaults**: explicitly test options set to `false`/`False`/`None`/`undefined` AND legacy/unconfigured inputs to guarantee zero pass-to-pass regressions.
+  4. **Degenerate, streaming & algorithmic fuzzing boundaries**: empty inputs (`""`, `[]`, `{}`), `null`/`None`/`undefined`, falsy `0`/`False`, multi-chunk stream splits mid-token/mid-delimiter, and (on standalone algorithmic tasks) **randomized small-$N$ brute-force differential fuzzing** (`fast(x) == naive_oracle(x)` over 100+ random cases + max-$N$ latency check).
 
-## 4. Grounded Cross-Verification (`adversarial_check`)
+## 4. KV-Aligned Cross-Verification & Post-Audit Regression Check (`adversarial_check`)
 
 - **Pure reasoning (when direct brute-force execution is unavailable)**: Call `adversarial_check(mode="reasoning")` to compare your answer against an unanchored blind derivation and grounded proof check.
-- **Multi-file code changes**: After your edits pass negative + positive `verify_probe` checks and existing tests, call `adversarial_check(mode="code_review")`—it automatically reads your modified files/hunks from disk and runs parallel **Positive Completeness** and **Negative-Path & Precedence-Conflict Breaker** verifiers gated by a **Specification Arbitrator** (`CONFIRMED_DEFECT` vs `FALSE_ALARM_IGNORE`).
-- Whenever `CONFIRMED_DEFECT` returns a `NEGATIVE_PROBE_CASE`, reproduce and verify it via `verify_probe` alongside existing tests before concluding.
+- **Multi-file code changes**: After your edits pass `verify_probe` and existing project tests, call `adversarial_check(mode="code_review")`—it inspects all modified files/hunks on disk across parallel **Positive Completeness** and **Negative-Path, Precedence & Legacy-Compatibility** auditors gated by a **Specification Arbitrator** (`CONFIRMED_DEFECT` vs `FALSE_ALARM_IGNORE`).
+- **Critical rule**: Whenever you edit any source file *after* `adversarial_check` (for example, to apply `REQUIRED_CORRECTION`), you **MUST re-run the repository's existing test suite** (and `tsc --noEmit` in TypeScript repos) before concluding so late negative-path fixes never break existing pass-to-pass tests.

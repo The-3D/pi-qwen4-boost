@@ -58,10 +58,20 @@ LOCAL_BIN = "/home/emilio/.local/bin"
 
 def ensure_shared_js_tools(cache_root: pathlib.Path) -> pathlib.Path:
     tools_dir = cache_root / "_shared_tools"
+    cap_shim = tools_dir / "_cap_parallelism.cjs"
     marker = tools_dir / ".ready_v1"
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    if not cap_shim.exists():
+        cap_shim.write_text(
+            'const os = require("node:os");\n'
+            'const cap = Math.max(2, Number(process.env.DEEPSWE_CPU_CAP || 3));\n'
+            'if (typeof os.availableParallelism === "function" && os.availableParallelism() > cap) {\n'
+            '  os.availableParallelism = () => cap;\n'
+            '}\n',
+            encoding="utf-8",
+        )
     if marker.exists():
         return tools_dir
-    tools_dir.mkdir(parents=True, exist_ok=True)
     global_dir = tools_dir / "global"
     opt_ctrf = tools_dir / "opt" / "ctrf"
     opt_jest = tools_dir / "opt" / "jest-ctrf"
@@ -189,6 +199,19 @@ def build_task_env_vars(
         env["PYTHONPATH"] = ":".join(py_paths)
     env["NODE_ENV"] = "development"
     env["CI"] = "true"
+    # Match official Harbor task container vCPU parallelism (2-3 vCPUs) so unscoped Jest/Vitest runs
+    # cannot spawn 31 Node VMs (~12 GiB RSS) on 32-thread hosts alongside local GPU/CPU inference.
+    env["DEEPSWE_CPU_CAP"] = env.get("DEEPSWE_CPU_CAP", "3")
+    env["VITEST_MAX_THREADS"] = "2"
+    env["VITEST_MAX_FORKS"] = "2"
+    env["RAYON_NUM_THREADS"] = "4"
+    env["OMP_NUM_THREADS"] = "4"
+    env["UV_THREADPOOL_SIZE"] = "4"
+    cap_shim = shared_tools / "_cap_parallelism.cjs"
+    shim_flags = f"--max-old-space-size=2048 --require {cap_shim}" if cap_shim.exists() else "--max-old-space-size=2048"
+    existing_node_opts = env.get("NODE_OPTIONS", "").strip()
+    if str(cap_shim) not in existing_node_opts:
+        env["NODE_OPTIONS"] = f"{existing_node_opts} {shim_flags}".strip()
     return env
 
 
@@ -772,9 +795,9 @@ def write_deepswe_markdown(
     p2p_pct = (100.0 * tot_p2p_p / tot_p2p_t) if tot_p2p_t else 0.0
 
     if harness == "pi-boost":
-        harness_tag = "`pi-qwen4-boost (v0.4)`"
-        harness_desc = "`@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v0.4.0"
-        notes_desc = f"Negative-path breaker + probe coverage + settlement gate ({f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
+        harness_tag = "`pi-qwen4-boost (v0.5)`"
+        harness_desc = "`@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v0.5.0"
+        notes_desc = f"TS loader/typecheck + bash/Jest guard + 2-tier P2P gate + KV-aligned multi-file audit ({f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
     elif harness == "qwen-code":
         harness_tag = "`Qwen Code (v1.0.0-preview.2)`"
         harness_desc = "`@qwen-code/qwen-code` (`qwen` CLI v1.0.0-preview.2, `--reasoning-effort high`, `--max-output-tokens 32768`)"
@@ -798,14 +821,15 @@ def write_deepswe_markdown(
         "|---|---:|---|",
         "| Qwen4-35B-A3B-MXFP8 + Stock `pi` (no boost) | 41.7% (5/12) | Stock `pi` baseline (85.9% F2P, 1 broken P2P test) |",
         "| Qwen4-35B-A3B-NVFP4 + `pi-qwen4-boost (v0.2)` | 50.0% (6/12) | Prior v0.2 run (260-line snapshot cap + 600s timeout; 96.8% F2P) |",
-        "| Claude Opus 4.7 (Max Effort, `mini-swe-agent`) | 54.0% | Official DeepSWE leaderboard reference |",
-        "| GPT-5.4 (XHigh Effort, `mini-swe-agent`) | 56.0% | Official DeepSWE leaderboard reference |",
+        "| Claude Opus 4.7 (Max Effort, `mini-swe-agent`) | 54.0% | Official DeepSWE leaderboard reference (10,800s timeout) |",
+        "| GPT-5.4 (XHigh Effort, `mini-swe-agent`) | 56.0% | Official DeepSWE leaderboard reference (10,800s timeout) |",
         "| Qwen4-35B-A3B-MXFP8 + `pi-qwen4-boost (v0.3)` | 58.3% (7/12) | `pi-qwen4-boost` v0.3.0 (95.2% F2P, 100.00% P2P) |",
-        "| Qwen3.8-Flash-Next (Official Reference) | 58.7% | Published open-weights reference |",
-        "| Claude Opus 4.8 (`mini-swe-agent`) | 59.0% | Published DeepSWE v1.1 reference |",
+        "| Qwen4-35B-A3B-MXFP8 + `pi-qwen4-boost (v0.4)` | 58.3% (7/12) | `pi-qwen4-boost` v0.4.0 (97.7% F2P, 99.99% P2P) |",
+        "| Qwen3.8-Flash-Next (Official Reference) | 58.7% | Published open-weights reference (10,800s timeout) |",
+        "| Claude Opus 4.8 (`mini-swe-agent`) | 59.0% | Published DeepSWE v1.1 reference (10,800s timeout) |",
         "| Qwen4-35B-A3B (Official Model Card Reference) | 61.8% | Official Qwen4-35B-A3B BF16 DeepSWE v1.1 baseline |",
-        "| GPT-5.5 (XHigh Effort, `mini-swe-agent`) | 70.0% | Frontier proprietary reference |",
-        "| Claude Opus 5 / 5.1 (Max Effort, `mini-swe-agent`) | 73.6% | Frontier proprietary reference |",
+        "| GPT-5.5 (XHigh Effort, `mini-swe-agent`) | 70.0% | Frontier proprietary reference (10,800s timeout) |",
+        "| Claude Opus 5 / 5.1 (Max Effort, `mini-swe-agent`) | 73.6% | Frontier proprietary reference (10,800s timeout) |",
         f"| **{model_label} + {harness_tag}** | **{pct:.1f}% ({resolved}/{n})** | **{notes_desc}** |",
         "",
         "## Per-Task Results",

@@ -835,3 +835,162 @@ export function sliceSymbol(options: SliceOptions): SliceResult {
 		formatted: sections.join("\n\n"),
 	};
 }
+
+export interface OutlineEntry {
+	kind: string;
+	name: string;
+	startLine: number;
+	endLine: number;
+	indent: number;
+	signature: string;
+}
+
+export interface FileOutlineResult {
+	found: boolean;
+	relPath: string;
+	totalLines: number;
+	entries: OutlineEntry[];
+	formatted: string;
+}
+
+const OUTLINE_DECL_PATTERNS: Array<{ kind: string; re: RegExp }> = [
+	{ kind: "class", re: /^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/ },
+	{ kind: "interface", re: /^\s*(?:export\s+)?(?:default\s+)?interface\s+([A-Za-z_$][\w$]*)/ },
+	{ kind: "type", re: /^\s*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\b/ },
+	{ kind: "enum", re: /^\s*(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)/ },
+	{ kind: "def", re: /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/ },
+	{ kind: "fn", re: /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\b/ },
+	{
+		kind: "const-fn",
+		re: /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b|<[^>]+>\s*\()/,
+	},
+	{
+		kind: "rust-item",
+		re: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*(?:fn|struct|enum|trait|impl)\s+([A-Za-z_]\w*)/,
+	},
+	{ kind: "go-fn", re: /^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\b/ },
+	{
+		kind: "method",
+		re: /^\s*(?:(?:public|private|protected|internal|static|final|abstract|virtual|override|readonly|async|get|set)\s+)+([A-Za-z_$][\w$]*)\s*(?:<[^>]+>)?\s*\(/,
+	},
+	{
+		kind: "method",
+		re: /^ {2,6}(?:async\s+)?([A-Za-z_$][\w$]*)\s*(?:<[^>]+>)?\s*\([^;]*\{\s*$/,
+	},
+];
+
+export function outlineFile(cwd: string, filePath: string, maxEntries = 140): FileOutlineResult {
+	const absPath = path.isAbsolute(filePath) ? filePath : path.resolve(cwd, filePath);
+	const relPath = path.relative(cwd, absPath);
+	if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+		return {
+			found: false,
+			relPath,
+			totalLines: 0,
+			entries: [],
+			formatted: `File not found: "${filePath}"`,
+		};
+	}
+
+	const raw = fs.readFileSync(absPath, "utf8");
+	const lines = raw.split(/\r?\n/);
+	const ext = path.extname(absPath).toLowerCase();
+	const importsSnippet = extractImportsSnippet(lines, ext);
+	const entries: OutlineEntry[] = [];
+
+	for (let i = 0; i < lines.length && entries.length < maxEntries; i++) {
+		const ln = lines[i] ?? "";
+		const trimmed = ln.trim();
+		if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("#") || trimmed.startsWith("*")) {
+			continue;
+		}
+		const indent = getIndentWidth(ln);
+		// Skip deeply nested local closures beyond 1-2 container levels
+		if (indent > 12) continue;
+
+		let matchedKind = "";
+		let matchedName = "";
+		for (const { kind, re } of OUTLINE_DECL_PATTERNS) {
+			const m = re.exec(ln);
+			if (m && m[1] && !CONTROL_FLOW_KEYWORDS.has(m[1])) {
+				matchedKind = kind;
+				matchedName = m[1];
+				break;
+			}
+		}
+		if (!matchedName) continue;
+
+		const span = INDENT_LANG_EXTS.has(ext) ? extractPythonBlock(lines, i) : extractBraceBlock(lines, i);
+		const sigClean = trimmed.replace(/\s+/g, " ").slice(0, 120);
+		entries.push({
+			kind: matchedKind,
+			name: matchedName,
+			startLine: i + 1,
+			endLine: span.endIdx + 1,
+			indent,
+			signature: sigClean,
+		});
+	}
+
+	const sections: string[] = [
+		`=== File Structural Outline: ${relPath} (${lines.length} lines, ${entries.length} symbols) ===`,
+	];
+	if (importsSnippet) {
+		sections.push(`--- File Imports ---\n${importsSnippet}`);
+	}
+	if (entries.length > 0) {
+		const body = entries
+			.map((e) => {
+				const pad = e.indent >= 2 ? "  " : "";
+				return `${pad}L${e.startLine}-L${e.endLine}: ${e.signature}`;
+			})
+			.join("\n");
+		sections.push(`--- Declarations (pass symbol/symbols to code_slice for full bodies + callers) ---\n${body}`);
+	} else {
+		sections.push("--- Declarations ---\n  (no top-level or class declarations detected)");
+	}
+
+	return {
+		found: true,
+		relPath,
+		totalLines: lines.length,
+		entries,
+		formatted: sections.join("\n\n"),
+	};
+}
+
+export interface BatchSliceOptions {
+	cwd: string;
+	symbols: string[];
+	filePath?: string;
+	includeCallers?: boolean;
+	maxCallerSites?: number;
+}
+
+export function sliceSymbols(options: BatchSliceOptions): {
+	results: SliceResult[];
+	formatted: string;
+} {
+	const cleaned = options.symbols
+		.map((s) => s.trim())
+		.filter(Boolean)
+		.slice(0, 6);
+	const perSymbolCallers = cleaned.length > 2 ? Math.min(options.maxCallerSites ?? 4, 4) : (options.maxCallerSites ?? 6);
+	const perSymbolLines = cleaned.length > 2 ? 140 : 180;
+
+	const results = cleaned.map((sym) =>
+		sliceSymbol({
+			cwd: options.cwd,
+			symbol: sym,
+			filePath: options.filePath,
+			includeCallers: options.includeCallers,
+			maxCallerSites: perSymbolCallers,
+			maxSymbolLines: perSymbolLines,
+		}),
+	);
+
+	return {
+		results,
+		formatted: results.map((r) => r.formatted).join("\n\n" + "=".repeat(64) + "\n\n"),
+	};
+}

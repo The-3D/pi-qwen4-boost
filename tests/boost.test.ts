@@ -7,14 +7,18 @@ import { describe, it } from "node:test";
 import {
 	analyzeProbeNegativeCoverage,
 	buildAuthoritativeSpecification,
+	buildCodeReviewPrompts,
 	collectWorkspaceCodeSnapshot,
 	computeTargetMaxTokens,
 	evaluateSettlementGate,
+	isRepoTestSuiteCommand,
+	isTsTypecheckCommand,
 	isVerificationBashCommand,
+	sanitizeBashToolInput,
 	shouldApplyTokenGuard,
 } from "../extensions/qwen4-boost.ts";
 import { runEphemeralProbe } from "../src/probe-runner.ts";
-import { parseSymbolQuery, sliceSymbol } from "../src/slice-engine.ts";
+import { outlineFile, parseSymbolQuery, sliceSymbol, sliceSymbols } from "../src/slice-engine.ts";
 
 describe("slice-engine", () => {
 	it("parses qualified symbol queries cleanly", () => {
@@ -363,7 +367,7 @@ describe("qwen4-boost helpers", () => {
 		});
 		assert.equal(fullGate.shouldBlock, false);
 
-		// 4. Never loops more than once per user prompt
+		// 4. Never loops more than once when no post-adversarial edit occurred
 		assert.equal(
 			evaluateSettlementGate({
 				dirtyCodeFiles: new Set(["src/serializer.ts"]),
@@ -374,5 +378,268 @@ describe("qwen4-boost helpers", () => {
 			}).shouldBlock,
 			false,
 		);
+
+		// 5. Tier-2 post-audit regression gate: blocks ONCE at settleGuardCount=1 when code was edited after adversarial_check
+		const postAuditGate = evaluateSettlementGate({
+			dirtyCodeFiles: new Set(["src/serializer.ts"]),
+			verifiedSinceLastEdit: true,
+			negativeProbeVerified: true,
+			adversarialCheckCount: 1,
+			settleGuardCount: 1,
+			repoTestRunSeen: true,
+			repoTestsPassedSinceLastEdit: false,
+			postAdversarialEditPendingRetest: true,
+		});
+		assert.equal(postAuditGate.shouldBlock, true);
+		assert.ok(postAuditGate.missingReasons.includes("post_audit_edit_untested"));
+		assert.match(postAuditGate.promptMessage, /Post-Audit Pass-to-Pass Regression Gate/);
+
+		// Never blocks at settleGuardCount >= 2
+		assert.equal(
+			evaluateSettlementGate({
+				dirtyCodeFiles: new Set(["src/serializer.ts"]),
+				verifiedSinceLastEdit: true,
+				negativeProbeVerified: true,
+				adversarialCheckCount: 1,
+				settleGuardCount: 2,
+				postAdversarialEditPendingRetest: true,
+			}).shouldBlock,
+			false,
+		);
+	});
+
+	it("caps bash timeouts and unscoped Jest worker pools while preserving explicit flags and non-Jest commands", () => {
+		const cmd1: { command: string; timeout?: number } = {
+			command: "cd /tmp/app && npx jest 2>&1 | tail -25",
+		};
+		const r1 = sanitizeBashToolInput(cmd1);
+		assert.equal(r1.timeoutAdjusted, true);
+		assert.equal(r1.jestWorkerCapped, true);
+		assert.equal(cmd1.timeout, 90);
+		assert.equal(cmd1.command, "cd /tmp/app && npx jest --maxWorkers=2 2>&1 | tail -25");
+
+		// Clamps excessive 600s model timeout down to 180s and leaves --runInBand untouched
+		const cmd2: { command: string; timeout?: number } = {
+			command: "npx jest --runInBand tests/foo.test.ts",
+			timeout: 600,
+		};
+		const r2 = sanitizeBashToolInput(cmd2);
+		assert.equal(r2.timeoutAdjusted, true);
+		assert.equal(r2.jestWorkerCapped, false);
+		assert.equal(cmd2.timeout, 180);
+
+		// Never rewrites filenames like `cat jest.config.ts`
+		const cmd3: { command: string; timeout?: number } = {
+			command: "cat jest.config.ts",
+			timeout: 30,
+		};
+		const r3 = sanitizeBashToolInput(cmd3);
+		assert.equal(r3.timeoutAdjusted, false);
+		assert.equal(r3.jestWorkerCapped, false);
+		assert.equal(cmd3.command, "cat jest.config.ts");
+
+		assert.equal(isRepoTestSuiteCommand("pytest -q"), true);
+		assert.equal(isRepoTestSuiteCommand("npm test"), true);
+		assert.equal(isTsTypecheckCommand("npx tsc --noEmit"), true);
+	});
+
+	it("guarantees fair multi-file snapshot representation across 8 modified source files and aligns KV prefix across branches", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-snap-fair-"));
+		try {
+			execFileSync("git", ["init", "-q"], { cwd: tmpDir });
+			execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tmpDir });
+			execFileSync("git", ["config", "user.name", "Tester"], { cwd: tmpDir });
+
+			fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
+			fs.mkdirSync(path.join(tmpDir, "tests"), { recursive: true });
+
+			for (let f = 1; f <= 8; f++) {
+				const lines = Array.from({ length: 180 }, (_, idx) => `export const mod${f}_val${idx} = ${idx};`);
+				fs.writeFileSync(path.join(tmpDir, "src", `module_${f}.ts`), lines.join("\n") + "\n", "utf8");
+			}
+			execFileSync("git", ["add", "."], { cwd: tmpDir });
+			execFileSync("git", ["commit", "-q", "-m", "base"], { cwd: tmpDir });
+
+			for (let f = 1; f <= 8; f++) {
+				const p = path.join(tmpDir, "src", `module_${f}.ts`);
+				const cur = fs.readFileSync(p, "utf8");
+				fs.writeFileSync(p, `${cur}export const UPDATED_MARKER_${f} = true;\n`, "utf8");
+			}
+			fs.writeFileSync(
+				path.join(tmpDir, "tests", "big.test.ts"),
+				Array.from({ length: 250 }, (_, i) => `const t_${i} = ${i};`).join("\n"),
+				"utf8",
+			);
+
+			const snap = collectWorkspaceCodeSnapshot(tmpDir, new Set(), 28000);
+			assert.match(snap, /Workspace Modification Manifest \(8 source, 1 test file\(s\)\)/);
+			for (let f = 1; f <= 8; f++) {
+				assert.match(snap, new RegExp(`=== File: src/module_${f}\\.ts \\(modified,`), `module_${f}.ts must not be dropped`);
+				assert.match(snap, new RegExp(`UPDATED_MARKER_${f}`));
+			}
+
+			// Verify KV-cache prefix alignment across Branch 1, Branch 2, and Arbitrator
+			const prompts = buildCodeReviewPrompts("Spec text", `\n\n${snap}`, "Candidate summary");
+			assert.ok(prompts.branch1User.startsWith(prompts.sharedArtifactPrefix));
+			assert.ok(prompts.branch2User.startsWith(prompts.sharedArtifactPrefix));
+			const arbUser = prompts.buildArbitratorUser("B1 OK", "B2 DEFECT");
+			assert.ok(arbUser.startsWith(prompts.sharedArtifactPrefix));
+			assert.match(prompts.branch2User, /Pass-to-Pass \(P2P\) Legacy Backward-Compatibility/);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("detects differential randomized fuzzing and @ts-expect-error negative coverage", () => {
+		const fuzzPy = [
+			"import random",
+			"for _ in range(200):",
+			"    n = random.randint(1, 8)",
+			"    assert fast_solve(n) == brute_solve(n)",
+		].join("\n");
+		const cov = analyzeProbeNegativeCoverage(fuzzPy, "python");
+		assert.equal(cov.hasNegativeCoverage, true);
+		assert.ok(cov.signals.includes("differential_or_randomized_fuzzing"));
+
+		const tsTypeNeg = "const ok: number = fn(1);\n// @ts-expect-error invalid string arg\nfn('bad');\n";
+		const tsCov = analyzeProbeNegativeCoverage(tsTypeNeg, "node");
+		assert.equal(tsCov.hasNegativeCoverage, true);
+		assert.ok(tsCov.signals.includes("exception_or_rejection_path"));
+	});
+});
+
+describe("v0.5 probe-runner TypeScript/Python & slice-engine batch/outline upgrades", () => {
+	it("resolves extensionless TS imports, directory index.ts, tsconfig paths aliases, enums, and checkTypes tsc diagnostics with zero residue", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-probe-ts-v05-"));
+		try {
+			fs.mkdirSync(path.join(tmpDir, "src", "nested"), { recursive: true });
+			fs.writeFileSync(
+				path.join(tmpDir, "tsconfig.json"),
+				[
+					"{",
+					"  // JSONC comment in tsconfig",
+					'  "compilerOptions": {',
+					'    "target": "ES2022",',
+					'    "module": "ESNext",',
+					'    "moduleResolution": "bundler",',
+					'    "strict": true,',
+					'    "baseUrl": ".",',
+					'    "paths": { "~/*": ["src/*"] }',
+					"  },",
+					'  "include": ["src"]',
+					"}",
+				].join("\n"),
+				"utf8",
+			);
+			fs.writeFileSync(
+				path.join(tmpDir, "src", "nested", "index.ts"),
+				[
+					"export enum Mode { Fast = 2, Safe = 5 }",
+					"export class Box<T> {",
+					"  constructor(public readonly value: T, public readonly mode: Mode) {}",
+					"}",
+				].join("\n"),
+				"utf8",
+			);
+			fs.writeFileSync(
+				path.join(tmpDir, "src", "service.ts"),
+				[
+					"import { Box, Mode } from './nested';",
+					"export function wrapFast<T>(val: T): Box<T> {",
+					"  return new Box(val, Mode.Fast);",
+					"}",
+				].join("\n"),
+				"utf8",
+			);
+
+			const beforeFiles = fs.readdirSync(tmpDir).sort();
+
+			// 1. Valid runtime + checkTypes=true + @ts-expect-error + ~/service alias
+			const okRes = await runEphemeralProbe({
+				runtime: "node",
+				cwd: tmpDir,
+				checkTypes: true,
+				code: [
+					"import { wrapFast } from '~/service';",
+					"const b = wrapFast<number>(21);",
+					"// @ts-expect-error number is not assignable to string",
+					"const bad: string = b.value;",
+					"void bad;",
+					"console.log('OUT=' + (b.value * b.mode));",
+				].join("\n"),
+			});
+			assert.equal(okRes.exitCode, 0, okRes.formatted);
+			assert.match(okRes.stdout, /OUT=42/);
+			assert.equal(okRes.typecheck?.passed, true);
+
+			// 2. Runtime would pass if stripped, but checkTypes=true catches generic type error!
+			const badTypeRes = await runEphemeralProbe({
+				runtime: "node",
+				cwd: tmpDir,
+				checkTypes: true,
+				code: [
+					"import { wrapFast } from './src/service';",
+					"const wrong: string = wrapFast(99).value;",
+					"console.log('RUNTIME_RAN=' + wrong);",
+				].join("\n"),
+			});
+			assert.equal(badTypeRes.exitCode, 1);
+			assert.equal(badTypeRes.typecheck?.passed, false);
+			assert.match(badTypeRes.formatted, /tsc --noEmit/);
+
+			// Zero untracked files left behind in cwd
+			assert.deepEqual(fs.readdirSync(tmpDir).sort(), beforeFiles);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("discovers Python src/ layout packages automatically and supports file outline + batch symbol slicing", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-src-py-v05-"));
+		try {
+			fs.mkdirSync(path.join(tmpDir, "src", "mypkg"), { recursive: true });
+			fs.writeFileSync(path.join(tmpDir, "src", "mypkg", "__init__.py"), "", "utf8");
+			fs.writeFileSync(
+				path.join(tmpDir, "src", "mypkg", "engine.py"),
+				[
+					"class StreamParser:",
+					"    def __init__(self, strict: bool = True):",
+					"        self.strict = strict",
+					"",
+					"    def feed(self, chunk: str) -> list[str]:",
+					"        return [x for x in chunk.split(',') if x]",
+					"",
+					"    def close(self) -> bool:",
+					"        return self.strict",
+				].join("\n"),
+				"utf8",
+			);
+
+			const pyRes = await runEphemeralProbe({
+				runtime: "python",
+				cwd: tmpDir,
+				code: "from mypkg.engine import StreamParser\nassert StreamParser().feed('a,,b') == ['a', 'b']\nprint('SRC_LAYOUT_OK')\n",
+			});
+			assert.equal(pyRes.exitCode, 0, pyRes.formatted);
+			assert.match(pyRes.stdout, /SRC_LAYOUT_OK/);
+
+			const outline = outlineFile(tmpDir, "src/mypkg/engine.py");
+			assert.equal(outline.found, true);
+			assert.ok(outline.entries.length >= 3);
+			assert.match(outline.formatted, /class StreamParser:/);
+			assert.match(outline.formatted, /def feed/);
+
+			const batch = sliceSymbols({
+				cwd: tmpDir,
+				symbols: ["StreamParser.feed", "StreamParser.close"],
+			});
+			assert.equal(batch.results.length, 2);
+			assert.equal(batch.results[0]?.found, true);
+			assert.equal(batch.results[1]?.found, true);
+			assert.match(batch.formatted, /def feed/);
+			assert.match(batch.formatted, /def close/);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0
+
+- **Zero-Dependency TypeScript/ESM Probe Loader & Compile-Time `tsc` Checking (`src/ts-probe-loader.mjs`, `src/probe-runner.ts`)**:
+  - Added native `module.registerHooks` TypeScript ESM loader for `verify_probe(runtime="node")`, resolving extensionless `.ts`/`.tsx` imports, directory `index.ts` imports, `.js -> .ts` ESM conventions, `tsconfig.json` `baseUrl`/`paths` aliases, and non-erasable TypeScript syntax (`enum`, `namespace`, constructor parameter properties) without requiring `tsx` in target repositories.
+  - Added `checkTypes?: boolean` (`tsc --noEmit` verification across workspace `tsconfig.json` + ephemeral probe scripts, supporting `@ts-expect-error`) plus automatic advisory diagnostics on modified `.ts`/`.tsx` files.
+  - Added automatic Python `src/`-layout `PYTHONPATH` discovery and `$VIRTUAL_ENV` interpreter resolution.
+- **Runaway `bash` Timeout & Child-Worker Pool Memory Guard (`tool_call` / `sanitizeBashToolInput`)**:
+  - Injects a safe per-command timeout (`90s` default, `180s` cap) when `bash` commands omit `timeout`, appending loop/stream-hang recovery guidance on timeout.
+  - Caps unscoped `jest` runs to `--maxWorkers=2` so high-core hosts cannot spawn dozens of Node worker VMs alongside local inference servers.
+- **Two-Tier Settlement Gate & Pass-to-Pass (`P2P`) Backward-Compatibility Invariant (`evaluateSettlementGate`, `buildCodeReviewPrompts`)**:
+  - Tracks `repoTestsPassedSinceLastEdit`, `postAdversarialEditPendingRetest`, and `tsTypecheckPending`: late source edits made *after* `adversarial_check` now trigger a second-tier regression gate requiring existing project tests to re-pass before concluding.
+  - Added explicit **Pass-to-Pass Legacy Backward-Compatibility** checks to `negative-path-breaker` and `spec-arbitrator` so negative validation never breaks default/legacy callers when new options or directives are omitted.
+- **Fair Multi-File Snapshot Budgeting & 95% KV Prefix-Cache Sharing (`collectWorkspaceCodeSnapshot`, `buildCodeReviewPrompts`)**:
+  - Emits a full `Workspace Modification Manifest` (`git diff --stat`) and allocates a fair per-file character quota across *all* modified production source files so multi-file patches never drop files #4+.
+  - Unified `systemPrompt` and shared `[Problem / Specification + Workspace Snapshot + Candidate Solution]` user prefix across `completeness-verifier`, `negative-path-breaker`, and `spec-arbitrator` for ~95% KV prefix-cache reuse on local inference servers.
+- **Batch & Structural-Outline `code_slice` (`outlineFile`, `sliceSymbols`)**:
+  - Added `symbols: string[]` batch slicing, `outline: true` (`path`-only structural declaration/line-span maps for large files), and automatic large-file truncation hints on `read`.
+- **Randomized Differential Fuzzing Detection (`analyzeProbeNegativeCoverage`)**:
+  - Recognizes `@ts-expect-error` and randomized/combinatorial small-$N$ brute-force differential probes (`random` / `Math.random` / `itertools`).
+
 ## 0.4.0
 
 - Added domain-general **Negative-Path, Rejection & Precedence-Conflict Verification** across `adversarial_check`, `verify_probe`, and `agent_before_settle`:

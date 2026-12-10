@@ -1,5 +1,5 @@
 /**
- * pi-qwen4-boost (v0.4)
+ * pi-qwen4-boost (v0.5)
  *
  * General reasoning & software-engineering accuracy booster for Qwen4-35B-A3B
  * and compact-active MoE reasoning models in @earendil-works/pi-coding-agent.
@@ -8,18 +8,24 @@
  * 1. Reasoning Output-Budget Guard (`before_provider_request`): prevents `<think>`
  *    starvation/truncation caused by 16k default `maxTokens` on OpenAI-compatible
  *    reasoning endpoints while keeping the prompt prefix 100% cache-stable.
- * 2. `code_slice`: language-agnostic function/method/class slicer with enclosing
+ * 2. Runaway `bash` Timeout & Child-Worker Memory Guard (`tool_call`): injects a
+ *    safe per-command timeout (`90s` default, `180s` cap) so infinite loops cannot
+ *    consume entire task budgets, and caps unscoped Jest/Vitest/thread pools (`--maxWorkers=2`)
+ *    to prevent host RAM OOM alongside local inference servers.
+ * 3. `code_slice`: language-agnostic single/batch symbol slicer (`symbol` / `symbols`)
+ *    and large-file structural outline (`outline: true` or `path` only) with enclosing
  *    class state and cross-workspace caller windows.
- * 3. `verify_probe`: zero-residue ephemeral verification runner (`python`, `node`
- *    with native TypeScript `.mts` + relative workspace imports, and `bash`) with
- *    automatic negative-test / rejection-path coverage detection.
- * 4. `adversarial_check`: grounded parallel verification (`Positive Completeness` +
- *    dedicated `Negative-Path & Precedence-Conflict Breaker` in `code_review` mode,
- *    or `Blind Solver` + `Proof Verifier` in `reasoning` mode) with hunk-aware
- *    workspace snapshots, authoritative user-prompt spec grounding, and conditional
- *    `Specification Arbitrator` (`CONFIRMED_DEFECT` vs `FALSE_ALARM_IGNORE`).
- * 5. Negative-Path & Post-Edit Settlement Gate (`agent_before_settle`): prevents
- *    happy-path-only early exits on modified source files.
+ * 4. `verify_probe`: zero-residue ephemeral verification runner (`python` with `src/` +
+ *    `$VIRTUAL_ENV` discovery, `node` with extensionless `.ts`/`.tsx`/`tsconfig` `paths` +
+ *    optional/advisory `tsc --noEmit` type-checking, and `bash`) with negative-coverage
+ *    and randomized differential-oracle detection.
+ * 5. `adversarial_check`: KV-prefix-cache-aligned parallel verification (`Positive Completeness`
+ *    + `Negative-Path, Precedence & Legacy-Compatibility Breaker` in `code_review` mode, or
+ *    `Blind Solver` + `Proof Verifier` in `reasoning` mode) with fair multi-file snapshot
+ *    budgeting across all touched source files and a `Specification Arbitrator`.
+ * 6. Two-Tier Negative-Path & Pass-to-Pass Regression Settlement Gate (`agent_before_settle`):
+ *    blocks happy-path-only exits and requires re-running existing repo tests if late edits
+ *    occur after `adversarial_check`.
  */
 
 import { execFileSync } from "node:child_process";
@@ -28,13 +34,14 @@ import * as path from "node:path";
 import type { Api, AssistantMessage, Model, ThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { type ProbeRuntime, runEphemeralProbe } from "../src/probe-runner.ts";
-import { sliceSymbol } from "../src/slice-engine.ts";
+import { type ProbeRuntime, runEphemeralProbe, runProbeTypecheck } from "../src/probe-runner.ts";
+import { outlineFile, sliceSymbol, sliceSymbols } from "../src/slice-engine.ts";
 
 interface BoostRuntimeConfig {
 	enabled: boolean;
 	tokenGuard: boolean;
 	verifyGuard: boolean;
+	bashGuard: boolean;
 	forceAllModels: boolean;
 }
 
@@ -45,6 +52,12 @@ export interface PerRunVerificationState {
 	adversarialCheckCount: number;
 	settleGuardCount: number;
 	activeUserPrompt: string;
+	repoTestRunSeen: boolean;
+	repoTestsPassedSinceLastEdit: boolean;
+	postAdversarialEditPendingRetest: boolean;
+	tsTypecheckPending: boolean;
+	readOutlineHintsShown: number;
+	codeSliceUsed: boolean;
 }
 
 export interface ProbeNegativeCoverage {
@@ -58,25 +71,61 @@ const LOCK_OR_GENERATED_FILE_RE =
 const DOC_ONLY_FILE_RE =
 	/(?:^|\/)(?:LICENSE|NOTICE|AUTHORS|CHANGELOG|README)(?:\.[A-Za-z0-9]+)?$|\.(?:md|markdown|txt|rst|adoc|png|jpe?g|gif|svg|webp|ico|pdf)$/i;
 
+const TEST_FILE_PATH_RE =
+	/(?:^|\/)(?:tests?|__tests__|specs?)(?:\/|$)|(?:\.test\.|\.spec\.|_test\.|^test_)/i;
+
 const READONLY_BASH_CMD_RE =
 	/^\s*(?:ls|pwd|cd|cat|head|tail|wc|nl|sed\s+-n|awk|find|grep|rg|fd|tree|stat|file|which|whereis|type|echo|printf|git\s+(?:status|diff|log|show|branch|rev-parse))\b/;
+
+const REPO_TEST_SUITE_CMD_RE =
+	/\b(?:pytest|py\.test|unittest|jest|vitest|mocha|ava|tap|tsd|cargo\s+test|go\s+test|ctest)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b/;
+
+const TS_TYPECHECK_CMD_RE =
+	/\btsc\b.*--noEmit\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:typecheck|type-check|check-types|build)\b/;
 
 const TARGET_MODEL_HINT_RE =
 	/\b(?:qwen|qwq|basalt|deepseek-r1|glm-4|minimax|kimi)\b|127\.0\.0\.1|localhost|0\.0\.0\.0/i;
 
+const DEFAULT_BASH_TIMEOUT_SEC = 90;
+const MAX_BASH_TIMEOUT_SEC = 180;
+
 const CORE_REASONING_GUIDELINES = [
 	"Before committing to a formula, deduction, or patch, pin exact input domains, ordering/tie-break rules, type/sign/rounding semantics, deep-vs-shallow mutation isolation, and degenerate boundary cases (0, 1, -1, empty, duplicates, extremes); never assume 1/2 symmetry without verifying an explicit constraint-preserving bijection.",
-	"Never verify only happy paths: when modifying code, explicitly probe negative/rejection paths (invalid/malformed inputs and exact exception/error/status types), override & collision precedence (explicit user handlers/fields/routes vs implicit/default/derived behavior), opt-out/disabled flags (`false`/`None`), and boundary/chunk-split states via `verify_probe` without leaving untracked scratch files in the repository.",
+	"Never verify only happy paths, and never break legacy callers: probe negative/rejection paths (invalid/malformed inputs and exact exception/error/status types), explicit-vs-implicit override/collision precedence, opt-out/disabled flags (`false`/`None`), boundary/chunk-split states, AND default/legacy backward-compatibility when new options or syntax are omitted via `verify_probe` without leaving untracked scratch files in the repository.",
 ];
 
+const SHARED_CODE_REVIEW_SYSTEM_PROMPT =
+	"You are an authoritative software specification, contract, and regression auditor operating over grounded workspace source files and unified diffs. " +
+	"Base every conclusion strictly on the Authoritative Problem / Specification and Actual Workspace Source Files provided in the shared artifact below. " +
+	"Never invent extra requirements that contradict or exceed the specification and existing codebase contracts.";
+
+const SHARED_REASONING_SYSTEM_PROMPT =
+	"You are a rigorous first-principles mathematical, logical, and algorithmic reasoning auditor. " +
+	"Check small cases explicitly, track exact domain/boundary/parity/sign invariants, and never assume 1/2 symmetry without exhibiting a constraint-preserving bijection that reverses the target condition.";
+
 const CODE_SLICE_PARAMS = Type.Object({
-	symbol: Type.String({
-		description:
-			"Function, method, class, struct, or type name to slice (supports `symbol`, `ClassName.method`, or `Module::symbol`).",
-	}),
+	symbol: Type.Optional(
+		Type.String({
+			description:
+				"Function, method, class, struct, or type name to slice (supports `symbol`, `ClassName.method`, or `Module::symbol`). Omit when passing `symbols` or inspecting a file's structural `outline` via `path`.",
+		}),
+	),
+	symbols: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Batch list of up to 6 symbol names (`['Router.add_route', 'Route.matches']`) to slice in a single turn.",
+		}),
+	),
 	path: Type.Optional(
 		Type.String({
-			description: "Optional relative or absolute file path to narrow the search.",
+			description:
+				"Relative or absolute file path. Narrows symbol lookup, OR when called without `symbol`/`symbols` (or with `outline: true`), returns a compact line-numbered structural map of all classes, methods, functions, and types in that file.",
+		}),
+	),
+	outline: Type.Optional(
+		Type.Boolean({
+			description:
+				"When true (with `path`), return a compact structural outline of all declarations and line ranges in `path`.",
 		}),
 	),
 	includeCallers: Type.Optional(
@@ -94,7 +143,7 @@ const CODE_SLICE_PARAMS = Type.Object({
 const VERIFY_PROBE_PARAMS = Type.Object({
 	runtime: Type.Union([Type.Literal("python"), Type.Literal("node"), Type.Literal("bash")], {
 		description:
-			"Execution runtime (`python`, `node` — supports native TypeScript `.ts`/`.mts` and relative `./src/...` imports — or `bash`).",
+			"Execution runtime (`python`, `node` — supports native TypeScript `.ts`/`.tsx`, extensionless `./src/...` imports, and `tsconfig.json` `paths` — or `bash`).",
 	}),
 	code: Type.String({
 		description:
@@ -103,6 +152,12 @@ const VERIFY_PROBE_PARAMS = Type.Object({
 	timeoutMs: Type.Optional(
 		Type.Number({
 			description: "Execution timeout in milliseconds (default: 20000, max: 90000).",
+		}),
+	),
+	checkTypes: Type.Optional(
+		Type.Boolean({
+			description:
+				"For `node`/TypeScript probes: also run `tsc --noEmit` against the workspace `tsconfig.json` + probe script (supports `@ts-expect-error` and generic inference checks).",
 		}),
 	),
 });
@@ -166,6 +221,63 @@ export function isVerificationBashCommand(command: string): boolean {
 	return segments.some((seg) => !READONLY_BASH_CMD_RE.test(seg));
 }
 
+export function isRepoTestSuiteCommand(command: string): boolean {
+	return REPO_TEST_SUITE_CMD_RE.test(command);
+}
+
+export function isTsTypecheckCommand(command: string): boolean {
+	return TS_TYPECHECK_CMD_RE.test(command);
+}
+
+export function sanitizeBashToolInput(
+	input: { command: string; timeout?: number },
+	defaultTimeoutSec = DEFAULT_BASH_TIMEOUT_SEC,
+	maxTimeoutSec = MAX_BASH_TIMEOUT_SEC,
+): { timeoutAdjusted: boolean; jestWorkerCapped: boolean } {
+	let timeoutAdjusted = false;
+	if (input.timeout === undefined || !Number.isFinite(input.timeout) || input.timeout <= 0) {
+		input.timeout = defaultTimeoutSec;
+		timeoutAdjusted = true;
+	} else if (input.timeout > maxTimeoutSec) {
+		input.timeout = maxTimeoutSec;
+		timeoutAdjusted = true;
+	}
+
+	let jestWorkerCapped = false;
+	if (typeof input.command === "string" && /\bjest\b/.test(input.command)) {
+		// Cap unscoped Jest runs to --maxWorkers=2 so 32-core hosts don't spawn 31 Node VMs alongside local inference
+		const jestCmdRe =
+			/(^|&&|\|\||;)\s*((?:npx\s+(?:--no-install\s+)?|pnpm\s+(?:exec\s+)?|yarn\s+(?:run\s+)?|\.?\/node_modules\/\.bin\/)?jest)(?=\s|$)(?![^|;&\n]*(?:--maxWorkers|-w\s|--runInBand|--version|--help))/g;
+		const rewritten = input.command.replace(jestCmdRe, (_full, prefix: string, runner: string) => {
+			jestWorkerCapped = true;
+			return `${prefix}${prefix ? " " : ""}${runner} --maxWorkers=2`;
+		});
+		if (jestWorkerCapped) {
+			input.command = rewritten;
+		}
+	}
+
+	return { timeoutAdjusted, jestWorkerCapped };
+}
+
+export function workspaceHasTestSuite(cwd: string): boolean {
+	try {
+		for (const dirName of ["tests", "test", "__tests__", "spec"]) {
+			const p = path.join(cwd, dirName);
+			if (fs.existsSync(p) && fs.statSync(p).isDirectory()) return true;
+		}
+		const pkgPath = path.join(cwd, "package.json");
+		if (fs.existsSync(pkgPath)) {
+			const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+			const testScript = String(pkg?.scripts?.test ?? "");
+			if (testScript && !testScript.includes("no test specified")) return true;
+		}
+	} catch {
+		// ignore
+	}
+	return false;
+}
+
 function stripProbeComments(code: string, runtime: ProbeRuntime): string {
 	if (runtime === "node") {
 		return code
@@ -179,8 +291,12 @@ export function analyzeProbeNegativeCoverage(code: string, runtime: ProbeRuntime
 	const stripped = stripProbeComments(code, runtime);
 	const signals: string[] = [];
 
+	const hasTsExpectError =
+		runtime === "node" && /(?:\/\/|\/\*)\s*@ts-expect-error\b/.test(code);
+
 	const hasExceptionAssertion =
-		runtime === "python"
+		hasTsExpectError ||
+		(runtime === "python"
 			? /\bpytest\.raises\b|\bassertRaises(?:Regex)?\b|\btry\s*:[\s\S]*?\bexcept\b|\.status_code\s*(?:==|!=|in)\s*(?:\[[^\]]*)?(?:4\d\d|5\d\d)\b/.test(
 					stripped,
 				)
@@ -188,7 +304,7 @@ export function analyzeProbeNegativeCoverage(code: string, runtime: ProbeRuntime
 				? /\bassert\.(?:throws|rejects)\b|\.(?:toThrow|toThrowError|rejects)\b|\btry\s*\{[\s\S]*?\bcatch\b|\.status(?:Code)?\s*(?:===?|!==?)\s*(?:4\d\d|5\d\d)\b/.test(
 						stripped,
 					)
-				: /!\s+\S+|\$\?\s*(?:-ne|-gt|!=)\s*0/.test(stripped);
+				: /!\s+\S+|\$\?\s*(?:-ne|-gt|!=)\s*0/.test(stripped));
 	if (hasExceptionAssertion) {
 		signals.push("exception_or_rejection_path");
 	}
@@ -221,24 +337,64 @@ export function analyzeProbeNegativeCoverage(code: string, runtime: ProbeRuntime
 		signals.push("empty_or_nullish_boundary");
 	}
 
+	const hasDifferentialFuzzing =
+		assertionMatches.length >= 1 &&
+		(/\brandom\.(?:randint|randrange|choice|choices|sample|shuffle|random|seed)\b/.test(stripped) ||
+			/\bMath\.random\s*\(/.test(stripped) ||
+			/\bitertools\.(?:product|permutations|combinations)\b/.test(stripped));
+	if (hasDifferentialFuzzing) {
+		signals.push("differential_or_randomized_fuzzing");
+	}
+
 	return {
 		hasNegativeCoverage: signals.length > 0,
 		signals,
 	};
 }
 
+export interface SettlementGateInput {
+	dirtyCodeFiles: Set<string>;
+	verifiedSinceLastEdit: boolean;
+	negativeProbeVerified: boolean;
+	adversarialCheckCount: number;
+	settleGuardCount: number;
+	repoTestRunSeen?: boolean;
+	repoTestsPassedSinceLastEdit?: boolean;
+	postAdversarialEditPendingRetest?: boolean;
+	tsTypecheckPending?: boolean;
+}
+
 export function evaluateSettlementGate(
-	state: Pick<
-		PerRunVerificationState,
-		| "dirtyCodeFiles"
-		| "verifiedSinceLastEdit"
-		| "negativeProbeVerified"
-		| "adversarialCheckCount"
-		| "settleGuardCount"
-	>,
+	state: SettlementGateInput,
 ): { shouldBlock: boolean; missingReasons: string[]; promptMessage: string } {
-	if (state.dirtyCodeFiles.size === 0 || state.settleGuardCount >= 1) {
+	if (state.dirtyCodeFiles.size === 0) {
 		return { shouldBlock: false, missingReasons: [], promptMessage: "" };
+	}
+
+	// Tier 2: only allow a second gate firing if source files were edited AFTER adversarial_check
+	// without re-running existing project tests / TypeScript typecheck (prevents late P2P regressions).
+	if (state.settleGuardCount >= 2) {
+		return { shouldBlock: false, missingReasons: [], promptMessage: "" };
+	}
+	if (state.settleGuardCount === 1 && !state.postAdversarialEditPendingRetest) {
+		return { shouldBlock: false, missingReasons: [], promptMessage: "" };
+	}
+
+	const modifiedList = Array.from(state.dirtyCodeFiles).slice(0, 6).join(", ");
+
+	if (state.settleGuardCount === 1 && state.postAdversarialEditPendingRetest) {
+		const reasons: string[] = ["post_audit_edit_untested"];
+		if (state.tsTypecheckPending) reasons.push("missing_ts_typecheck");
+		const tsClause = state.tsTypecheckPending
+			? " and verify TypeScript types (`verify_probe` with `checkTypes: true` or `tsc --noEmit`)"
+			: "";
+		return {
+			shouldBlock: true,
+			missingReasons: reasons,
+			promptMessage:
+				`[Post-Audit Pass-to-Pass Regression Gate] Source file(s) (${modifiedList}) were modified AFTER \`adversarial_check\` without re-running existing project tests. ` +
+				`Late negative-path edits frequently break pre-existing default/legacy behavior: re-run the project's existing test suite${tsClause} now and fix any regression before concluding.`,
+		};
 	}
 
 	const missingReasons: string[] = [];
@@ -251,29 +407,44 @@ export function evaluateSettlementGate(
 	if (state.adversarialCheckCount < 1) {
 		missingReasons.push("missing_adversarial_check");
 	}
+	if (state.repoTestRunSeen && state.repoTestsPassedSinceLastEdit === false) {
+		missingReasons.push("missing_repo_regression_test");
+	}
+	if (state.tsTypecheckPending) {
+		missingReasons.push("missing_ts_typecheck");
+	}
 
 	if (missingReasons.length === 0) {
 		return { shouldBlock: false, missingReasons: [], promptMessage: "" };
 	}
 
-	const modifiedList = Array.from(state.dirtyCodeFiles).slice(0, 6).join(", ");
 	const requiredSteps: string[] = [];
 
 	if (!state.negativeProbeVerified || !state.verifiedSinceLastEdit) {
 		requiredSteps.push(
-			"Run `verify_probe` testing NEGATIVE, REJECTION & CONFLICT cases — not just happy paths: invalid/malformed inputs (verifying exact exception/error/status types), explicit-vs-implicit override or field/route collision precedence, opt-out/disabled flags (`false`/`None`), and empty/null/falsy/chunk-boundary inputs (plus re-run existing project tests if files changed).",
+			"Run `verify_probe` testing NEGATIVE, REJECTION & CONFLICT (plus LEGACY-DEFAULT) cases — not just happy paths: invalid/malformed inputs (exact exception/error/status types), explicit-vs-implicit override/collision precedence, opt-out/disabled flags (`false`/`None`), empty/null/chunk-boundary inputs, and unchanged legacy behavior when new options/syntax are absent.",
+		);
+	}
+	if (state.tsTypecheckPending) {
+		requiredSteps.push(
+			"Verify compile-time TypeScript types via `verify_probe(runtime='node', checkTypes=true, ...)` or `tsc --noEmit` so generic inference and overload signatures compile cleanly.",
+		);
+	}
+	if (state.repoTestRunSeen && state.repoTestsPassedSinceLastEdit === false) {
+		requiredSteps.push(
+			"Re-run the repository's existing test suite after your latest edit to guarantee zero pass-to-pass (P2P) regressions.",
 		);
 	}
 	if (state.adversarialCheckCount < 1) {
 		requiredSteps.push(
-			"Call `adversarial_check(mode='code_review')` to run parallel positive-completeness and negative-path/conflict verification against your actual modified files on disk.",
+			"Call `adversarial_check(mode='code_review')` to run parallel positive-completeness and negative-path/backward-compatibility verification against your actual modified files on disk.",
 		);
 	}
 
 	const numbered = requiredSteps.map((s, idx) => `${idx + 1}. ${s}`).join(" ");
 	const promptMessage =
-		`[Negative-Path & Specification Gate] Modified source file(s) (${modifiedList}) currently lack complete negative-path/adversarial verification (${missingReasons.join(", ")}). ` +
-		`Before concluding: ${numbered} Fix any discovered failure and confirm clean test passage.`;
+		`[Negative-Path & Specification Gate] Modified source file(s) (${modifiedList}) currently lack complete verification (${missingReasons.join(", ")}). ` +
+		`Before concluding: ${numbered} Fix any discovered failure and confirm existing project tests pass.`;
 
 	return {
 		shouldBlock: true,
@@ -308,7 +479,6 @@ function runGitQuiet(cwd: string, args: string[]): string | null {
 
 function parseDiffChangedWindows(diffZeroText: string, totalLines: number, pad = 40): Array<[number, number]> {
 	const rawRanges: Array<[number, number]> = [];
-	// Include top-of-file header window (imports, constants, exported types)
 	rawRanges.push([1, Math.min(totalLines, 55)]);
 
 	const hunkRe = /^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@/gm;
@@ -343,7 +513,6 @@ export function buildAuthoritativeSpecification(
 	const rawPrompt = activeUserPrompt.trim();
 	if (!rawPrompt) return summary;
 
-	// If callerProblem already contains the full user prompt verbatim, avoid duplication.
 	const normSummary = summary.replace(/\s+/g, " ");
 	const normPrompt = rawPrompt.replace(/\s+/g, " ");
 	if (normSummary.includes(normPrompt)) {
@@ -371,10 +540,39 @@ export function buildAuthoritativeSpecification(
 	);
 }
 
+function isIgnoredProbeFile(nameOrRel: string): boolean {
+	const base = path.basename(nameOrRel);
+	return base.startsWith(".pi_verify_probe_") || base.startsWith(".pi_verify_tsconfig_");
+}
+
+function truncateBlockPreservingDiff(bodyText: string, maxChars: number): string {
+	if (bodyText.length <= maxChars) return bodyText;
+	const diffMarker = "\n\n--- Unified Diff (";
+	const diffIdx = bodyText.indexOf(diffMarker);
+	if (diffIdx > 0) {
+		const codePart = bodyText.slice(0, diffIdx);
+		const diffPart = bodyText.slice(diffIdx);
+		const diffBudget = Math.min(diffPart.length, Math.floor(maxChars * 0.45));
+		const codeBudget = Math.max(600, maxChars - diffBudget - 60);
+		const trimmedCode =
+			codePart.length > codeBudget
+				? `${codePart.slice(0, codeBudget)}\n... [${codePart.length - codeBudget} code chars omitted under multi-file budget] ...`
+				: codePart;
+		const trimmedDiff =
+			diffPart.length > diffBudget
+				? `${diffPart.slice(0, diffBudget)}\n... [${diffPart.length - diffBudget} diff chars omitted] ...`
+				: diffPart;
+		return `${trimmedCode}${trimmedDiff}`;
+	}
+	const head = Math.floor(maxChars * 0.7);
+	const tail = Math.max(200, maxChars - head - 60);
+	return `${bodyText.slice(0, head)}\n... [${bodyText.length - head - tail} chars omitted] ...\n${bodyText.slice(bodyText.length - tail)}`;
+}
+
 export function collectWorkspaceCodeSnapshot(
 	cwd: string,
 	dirtyFiles: ReadonlySet<string>,
-	maxTotalChars = 32000,
+	maxTotalChars = 36000,
 ): string {
 	const isGitRepo = runGitQuiet(cwd, ["rev-parse", "--is-inside-work-tree"])?.trim() === "true";
 	const effectiveDirtyAbs = new Set<string>();
@@ -385,7 +583,7 @@ export function collectWorkspaceCodeSnapshot(
 		if (
 			!DOC_ONLY_FILE_RE.test(rel) &&
 			!LOCK_OR_GENERATED_FILE_RE.test(rel) &&
-			!path.basename(abs).startsWith(".pi_verify_probe_") &&
+			!isIgnoredProbeFile(abs) &&
 			fs.existsSync(abs) &&
 			fs.statSync(abs).isFile()
 		) {
@@ -393,7 +591,6 @@ export function collectWorkspaceCodeSnapshot(
 		}
 	}
 
-	// Also discover any source files modified or created via `bash` scripts via `git status --porcelain`
 	if (isGitRepo) {
 		const statusOut = runGitQuiet(cwd, ["status", "--porcelain", "-uall"]);
 		if (statusOut) {
@@ -409,7 +606,7 @@ export function collectWorkspaceCodeSnapshot(
 					!relPath ||
 					DOC_ONLY_FILE_RE.test(relPath) ||
 					LOCK_OR_GENERATED_FILE_RE.test(relPath) ||
-					path.basename(relPath).startsWith(".pi_verify_probe_")
+					isIgnoredProbeFile(relPath)
 				) {
 					continue;
 				}
@@ -421,17 +618,23 @@ export function collectWorkspaceCodeSnapshot(
 		}
 	}
 
-	const filesToRead: string[] = [...effectiveDirtyAbs];
+	// Prioritize modified production source files FIRST so multi-file patches never drop late source files
+	const dirtyProdFiles: string[] = [];
+	const dirtyTestFiles: string[] = [];
+	for (const abs of [...effectiveDirtyAbs].sort()) {
+		const rel = path.relative(cwd, abs);
+		if (TEST_FILE_PATH_RE.test(rel)) dirtyTestFiles.push(abs);
+		else dirtyProdFiles.push(abs);
+	}
 
-	// Also include small sibling source files in the same directories so cross-file caller contracts are visible
-	const seen = new Set(filesToRead);
-	for (const abs of [...effectiveDirtyAbs]) {
-		if (filesToRead.length >= 10) break;
+	const siblingFiles: string[] = [];
+	const seen = new Set<string>([...dirtyProdFiles, ...dirtyTestFiles]);
+	for (const abs of dirtyProdFiles) {
+		if (seen.size >= 12) break;
 		const dir = path.dirname(abs);
 		try {
 			for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-				if (!entry.isFile()) continue;
-				if (entry.name.startsWith(".pi_verify_probe_")) continue;
+				if (!entry.isFile() || isIgnoredProbeFile(entry.name)) continue;
 				const siblingAbs = path.join(dir, entry.name);
 				const siblingRel = path.relative(cwd, siblingAbs);
 				if (
@@ -443,9 +646,9 @@ export function collectWorkspaceCodeSnapshot(
 				}
 				if (/\.(?:py|ts|tsx|js|mjs|cjs|rs|go|java|c|cpp|h|hpp)$/i.test(entry.name)) {
 					seen.add(siblingAbs);
-					filesToRead.push(siblingAbs);
+					siblingFiles.push(siblingAbs);
 				}
-				if (filesToRead.length >= 10) break;
+				if (seen.size >= 12) break;
 			}
 		} catch {
 			// ignore
@@ -454,17 +657,31 @@ export function collectWorkspaceCodeSnapshot(
 
 	const chunks: string[] = [];
 	let usedChars = 0;
-	const FULL_FILE_LINE_THRESHOLD = 320;
 
-	for (const abs of filesToRead) {
+	if (dirtyProdFiles.length + dirtyTestFiles.length > 0) {
+		const manifestLines = [
+			`=== Workspace Modification Manifest (${dirtyProdFiles.length} source, ${dirtyTestFiles.length} test file(s)) ===`,
+			...dirtyProdFiles.map((a) => `  [modified-source] ${path.relative(cwd, a)}`),
+			...dirtyTestFiles.map((a) => `  [modified-test]   ${path.relative(cwd, a)}`),
+		];
+		const diffStat = isGitRepo ? runGitQuiet(cwd, ["diff", "--stat", "HEAD"])?.trim() : "";
+		if (diffStat) {
+			manifestLines.push("--- git diff --stat HEAD ---", diffStat.slice(0, 1800));
+		}
+		const manifestBlock = manifestLines.join("\n");
+		chunks.push(manifestBlock);
+		usedChars += manifestBlock.length;
+	}
+
+	const FULL_FILE_LINE_THRESHOLD = 320;
+	const renderFileBody = (abs: string, isModified: boolean): { header: string; body: string } | null => {
 		try {
 			const raw = fs.readFileSync(abs, "utf8");
 			const lines = raw.split(/\r?\n/);
 			const rel = path.relative(cwd, abs);
-			const isModified = effectiveDirtyAbs.has(abs);
 			const tag = isModified ? "modified" : "sibling";
-
 			let bodyText = "";
+
 			if (lines.length <= FULL_FILE_LINE_THRESHOLD) {
 				bodyText = lines.map((ln, idx) => `L${idx + 1}: ${ln}`).join("\n");
 				if (isGitRepo && isModified) {
@@ -490,7 +707,6 @@ export function collectWorkspaceCodeSnapshot(
 						bodyText += `\n\n--- Unified Diff (${rel}) ---\n${diffCompact.slice(0, 8000)}`;
 					}
 				} else {
-					// Newly created untracked large file: include head + tail with exact line numbers
 					const head = lines
 						.slice(0, 200)
 						.map((ln, idx) => `L${idx + 1}: ${ln}`)
@@ -503,22 +719,114 @@ export function collectWorkspaceCodeSnapshot(
 					bodyText = `${head}\n...\n${tail}`;
 				}
 			} else {
-				// Large unmodified sibling file: include top declarations/exports
 				bodyText = lines
 					.slice(0, 180)
 					.map((ln, idx) => `L${idx + 1}: ${ln}`)
 					.join("\n");
 			}
 
-			const block = `=== File: ${rel} (${tag}, ${lines.length} lines) ===\n${bodyText}`;
-			if (usedChars + block.length > maxTotalChars && chunks.length > 0) break;
-			chunks.push(block);
-			usedChars += block.length;
+			return {
+				header: `=== File: ${rel} (${tag}, ${lines.length} lines) ===`,
+				body: bodyText,
+			};
 		} catch {
-			// ignore unreadable file
+			return null;
 		}
+	};
+
+	// Guarantee every modified production source file gets fair budget share so none are dropped!
+	const prodPoolBudget = Math.max(8000, Math.floor((maxTotalChars - usedChars) * (dirtyTestFiles.length || siblingFiles.length ? 0.84 : 0.98)));
+	for (let idx = 0; idx < dirtyProdFiles.length; idx++) {
+		const rendered = renderFileBody(dirtyProdFiles[idx]!, true);
+		if (!rendered) continue;
+		const remainingProd = dirtyProdFiles.length - idx;
+		const remainingPool = Math.max(2400 * remainingProd, prodPoolBudget - (usedChars - (chunks[0]?.length ?? 0)));
+		const fairQuota = Math.max(2400, Math.floor(remainingPool / remainingProd));
+		const boundedBody = truncateBlockPreservingDiff(rendered.body, fairQuota);
+		const block = `${rendered.header}\n${boundedBody}`;
+		chunks.push(block);
+		usedChars += block.length;
 	}
+
+	// Append modified test files & unmodified siblings within remaining total budget
+	const secondaryFiles: Array<{ abs: string; modified: boolean }> = [
+		...dirtyTestFiles.map((abs) => ({ abs, modified: true })),
+		...siblingFiles.map((abs) => ({ abs, modified: false })),
+	];
+	for (const item of secondaryFiles) {
+		const remaining = maxTotalChars - usedChars;
+		if (remaining < 1200) break;
+		const rendered = renderFileBody(item.abs, item.modified);
+		if (!rendered) continue;
+		const boundedBody = truncateBlockPreservingDiff(rendered.body, Math.min(remaining - 120, 6500));
+		const block = `${rendered.header}\n${boundedBody}`;
+		if (usedChars + block.length > maxTotalChars && chunks.length > 1) break;
+		chunks.push(block);
+		usedChars += block.length;
+	}
+
 	return chunks.join("\n\n");
+}
+
+export function buildCodeReviewPrompts(
+	authoritativeSpec: string,
+	fullContextSection: string,
+	candidateSolution: string,
+): {
+	sharedSystemPrompt: string;
+	sharedArtifactPrefix: string;
+	branch1User: string;
+	branch2User: string;
+	buildArbitratorUser: (branch1Text: string, branch2Text: string) => string;
+} {
+	const sharedArtifactPrefix =
+		`=== SHARED VERIFICATION ARTIFACT ===\n` +
+		`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n\n` +
+		`Candidate Solution:\n${candidateSolution.trim()}\n` +
+		`=== END SHARED VERIFICATION ARTIFACT ===\n\n`;
+
+	const branch1User =
+		`${sharedArtifactPrefix}` +
+		`=== YOUR AUDIT ROLE: POSITIVE COMPLETENESS & CONTRACT VERIFIER ===\n` +
+		`Audit the actual workspace source files and unified diffs clause-by-clause against the Problem / Specification:\n` +
+		`1. Omitted specification clauses: check every requirement, option/parameter combination, return field/type, formatting rule, and cross-file export/wiring in the specification against the actual code/diff.\n` +
+		`2. Shallow-vs-deep copy aliasing (\`dict(x)\` / \`{...x}\` / \`slice()\` leaving nested arrays/lists/dicts/Maps/Sets shared so caller mutations leak across runs).\n` +
+		`3. Cross-file caller/callee contract, generic type signature, or export mismatches.\n` +
+		`STRICT ANTI-HALLUCINATION RULE: Do NOT invent style nits or extra requirements not stated or implied by the specification. Only output \`VERDICT: DEFECT_FOUND\` if you can cite an unimplemented specification clause or construct a concrete input + line-level failure trace on the actual code.\n` +
+		`End with EITHER:\n\`VERDICT: VERIFIED\`\nOR:\n\`VERDICT: DEFECT_FOUND\`\n\`WITNESS: <missing spec clause or concrete input + line-level failure trace>\``;
+
+	const branch2User =
+		`${sharedArtifactPrefix}` +
+		`=== YOUR AUDIT ROLE: NEGATIVE-PATH, PRECEDENCE & LEGACY-COMPATIBILITY BREAKER ===\n` +
+		`Ignore happy-path examples that already work. Hunt EXCLUSIVELY for concrete bugs in negative, rejection, override, boundary, AND pass-to-pass backward-compatibility paths on the actual code on disk:\n` +
+		`1. Invalid, malformed, truncated, corrupt, or unexpected-type inputs: does the code raise/return the exact required exception, status code, or fallback when required by the specification?\n` +
+		`2. Precedence, override & collision rules: when explicit user definitions, custom handlers/routes, existing fields/keys, or subclass overrides collide with implicit/default/flattened/inherited behavior, does the code enforce the exact winner/error rule without clobbering or duplicating explicit entries?\n` +
+		`3. Opt-out / disabled flags & polarity toggles: when boolean/config options are explicitly \`false\`/\`False\`/\`None\`/\`undefined\` or omitted, do extra fields/headers/metadata still leak into the output?\n` +
+		`4. Degenerate & language-trap boundaries: empty inputs (\`''\`, \`[]\`, \`{}\`), \`null\`/\`None\`/\`undefined\`, falsy \`0\`/\`False\` confused with missing values, Python \`isinstance(True, int)\`, multi-chunk stream splits mid-token/mid-delimiter (ensuring buffer progress with zero infinite loops), and circular/non-standard objects.\n` +
+		`5. Pass-to-Pass (P2P) Legacy Backward-Compatibility: when new directives/options/syntax are NOT used — or when pre-existing legacy syntax/comments/inputs appear — does behavior remain 100% backward-compatible with \`HEAD\` without over-eagerly raising errors on legacy inputs?\n` +
+		`STRICT ANTI-HALLUCINATION RULE: Do NOT invent stricter rejection rules than the specification and existing codebase contracts allow. Only output \`VERDICT: DEFECT_FOUND\` if you can cite the violated specification rule or broken legacy contract AND trace a concrete input line-by-line.\n` +
+		`End with EITHER:\n\`VERDICT: VERIFIED\`\nOR:\n\`VERDICT: DEFECT_FOUND\`\n\`NEGATIVE_WITNESS: <concrete negative/conflict/legacy input -> actual code output/error vs required output/error + file:line>\``;
+
+	const buildArbitratorUser = (branch1Text: string, branch2Text: string): string =>
+		`${sharedArtifactPrefix}` +
+		`=== PARALLEL AUDITOR FINDINGS ===\n` +
+		`Branch 1 (completeness-verifier) Output:\n${branch1Text}\n\n` +
+		`Branch 2 (negative-path-breaker) Output:\n${branch2Text}\n\n` +
+		`=== YOUR AUDIT ROLE: IMPARTIAL SPECIFICATION & BACKWARD-COMPATIBILITY ARBITRATOR ===\n` +
+		`Adjudicate the findings above strictly against the Problem / Specification and Actual Workspace Source Files:\n` +
+		`1. REJECT false alarms & P2P regression traps: if the current code already handles the claimed input properly, OR if an auditor invented an extra requirement/rejection not supported by the specification, OR if tightening validation as suggested would break pre-existing legacy callers/default behavior when new options/syntax are not used, output \`ARBITRATOR_DECISION: FALSE_ALARM_IGNORE\`.\n` +
+		`2. CONFIRM genuine bugs/omissions/regressions: if ANY claimed positive, negative-path, override/collision precedence, opt-out flag, infinite-loop, or broken legacy backward-compatibility flaw is genuinely reproducible against the actual code, output:\n` +
+		`\`ARBITRATOR_DECISION: CONFIRMED_DEFECT\`\n` +
+		`\`REQUIRED_CORRECTION: <exact minimal fix preserving all existing pass-to-pass legacy behavior>\`\n` +
+		`\`NEGATIVE_PROBE_CASE: <concrete failing input and expected outcome/exception to verify with verify_probe>\``;
+
+	return {
+		sharedSystemPrompt: SHARED_CODE_REVIEW_SYSTEM_PROMPT,
+		sharedArtifactPrefix,
+		branch1User,
+		branch2User,
+		buildArbitratorUser,
+	};
 }
 
 function extractTaggedValue(text: string, tag: string): string {
@@ -536,6 +844,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		enabled: process.env.QWEN_BOOST_DISABLE !== "1",
 		tokenGuard: true,
 		verifyGuard: process.env.QWEN_BOOST_NO_VERIFY_GUARD !== "1",
+		bashGuard: process.env.QWEN_BOOST_NO_BASH_GUARD !== "1",
 		forceAllModels: process.env.QWEN_BOOST_FORCE === "1",
 	};
 
@@ -546,6 +855,12 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		adversarialCheckCount: 0,
 		settleGuardCount: 0,
 		activeUserPrompt: "",
+		repoTestRunSeen: false,
+		repoTestsPassedSinceLastEdit: true,
+		postAdversarialEditPendingRetest: false,
+		tsTypecheckPending: false,
+		readOutlineHintsShown: 0,
+		codeSliceUsed: false,
 	};
 
 	pi.registerFlag("no-qwen-boost", {
@@ -598,7 +913,18 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	});
 
 	// -------------------------------------------------------------------------
-	// 2. Cache-Safe Reasoning & Verification Guidelines + User Prompt Capture
+	// 2. Runaway `bash` Timeout & Child-Worker Pool Memory Guard
+	// -------------------------------------------------------------------------
+	pi.on("tool_call", (event) => {
+		if (!isBoostEnabled() || !config.bashGuard) return undefined;
+		if (event.toolName === "bash" && event.input && typeof event.input === "object") {
+			sanitizeBashToolInput(event.input as { command: string; timeout?: number });
+		}
+		return undefined;
+	});
+
+	// -------------------------------------------------------------------------
+	// 3. Cache-Safe Reasoning & Verification Guidelines + User Prompt Capture
 	// -------------------------------------------------------------------------
 	pi.on("before_agent_start", (event) => {
 		if (event.messageType === "user" && typeof event.prompt === "string" && event.prompt.trim()) {
@@ -614,39 +940,121 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	});
 
 	// -------------------------------------------------------------------------
-	// 3. Per-Run Post-Edit Verification State & Settlement Guard
+	// 4. Per-Run Post-Edit Verification State & Two-Tier Settlement Guard
 	// -------------------------------------------------------------------------
-	pi.on("agent_start", () => {
+	pi.on("agent_start", (_event, ctx) => {
 		runState.dirtyCodeFiles.clear();
 		runState.verifiedSinceLastEdit = true;
 		runState.negativeProbeVerified = false;
 		runState.adversarialCheckCount = 0;
 		runState.settleGuardCount = 0;
+		runState.repoTestRunSeen = workspaceHasTestSuite(ctx.cwd);
+		runState.repoTestsPassedSinceLastEdit = true;
+		runState.postAdversarialEditPendingRetest = false;
+		runState.tsTypecheckPending = false;
+		runState.readOutlineHintsShown = 0;
+		runState.codeSliceUsed = false;
 	});
 
-	pi.on("tool_result", (event) => {
-		if (!isBoostEnabled() || !config.verifyGuard) return;
+	pi.on("tool_result", (event, ctx) => {
+		if (!isBoostEnabled()) return undefined;
+
+		if (event.toolName === "code_slice" && !event.isError) {
+			runState.codeSliceUsed = true;
+			return undefined;
+		}
+
+		// Surface a lightweight outline/slice hint when `read` truncates a large source file
+		if (
+			event.toolName === "read" &&
+			!event.isError &&
+			!runState.codeSliceUsed &&
+			runState.readOutlineHintsShown < 2
+		) {
+			const readPath = typeof event.input?.path === "string" ? event.input.path.trim() : "";
+			if (readPath && /\.(?:py|ts|tsx|js|mjs|cjs|rs|go|java|c|cpp)$/i.test(readPath)) {
+				const firstText = event.content?.find((b) => b.type === "text");
+				if (
+					firstText &&
+					firstText.type === "text" &&
+					/(?:Use offset=|lines remaining|truncated)/i.test(firstText.text)
+				) {
+					runState.readOutlineHintsShown += 1;
+					return {
+						content: event.content.map((blk) =>
+							blk === firstText
+								? {
+										...blk,
+										text:
+											`${blk.text}\n\n` +
+											`[Large File Tip] Use \`code_slice(path="${readPath}", outline=true)\` for a full class/method line map, or \`code_slice(symbols=[...], path="${readPath}")\` to extract complete method bodies + enclosing class state + callers in one turn.`,
+									}
+								: blk,
+						),
+					};
+				}
+			}
+		}
+
+		// Append actionable recovery diagnostic when a `bash` command hits timeout
+		if (event.toolName === "bash" && event.isError) {
+			const firstText = event.content?.find((b) => b.type === "text");
+			if (
+				firstText &&
+				firstText.type === "text" &&
+				/(?:timed?\s*out|timeout:\d+)/i.test(firstText.text)
+			) {
+				return {
+					content: event.content.map((blk) =>
+						blk === firstText
+							? {
+									...blk,
+									text:
+										`${blk.text}\n\n` +
+										`[Bash Timeout Diagnostic] Command exceeded its per-command timeout — typically caused by a non-advancing parser/stream loop, infinite generator, or blocking wait. Reproduce on a tiny input with \`verify_probe\` (20s cap) to locate and fix the non-terminating loop.`,
+								}
+							: blk,
+					),
+				};
+			}
+		}
+
+		if (!config.verifyGuard) return undefined;
 
 		if (!event.isError && (event.toolName === "edit" || event.toolName === "write")) {
 			const rawPath = typeof event.input?.path === "string" ? event.input.path.trim() : "";
-			if (rawPath && !DOC_ONLY_FILE_RE.test(rawPath)) {
+			if (rawPath && !DOC_ONLY_FILE_RE.test(rawPath) && !LOCK_OR_GENERATED_FILE_RE.test(rawPath)) {
 				runState.dirtyCodeFiles.add(rawPath);
 				runState.verifiedSinceLastEdit = false;
+				if (!TEST_FILE_PATH_RE.test(rawPath)) {
+					if (runState.repoTestRunSeen) {
+						runState.repoTestsPassedSinceLastEdit = false;
+					}
+					if (runState.adversarialCheckCount >= 1 && runState.repoTestRunSeen) {
+						runState.postAdversarialEditPendingRetest = true;
+					}
+					if (/\.(?:ts|tsx|mts|cts)$/i.test(rawPath) && fs.existsSync(path.join(ctx.cwd, "tsconfig.json"))) {
+						runState.tsTypecheckPending = true;
+					}
+				}
 			}
-			return;
+			return undefined;
 		}
 
 		if (event.toolName === "verify_probe" && !event.isError) {
 			const details = event.details as
-				| { exitCode?: number | null; hasNegativeCoverage?: boolean }
+				| { exitCode?: number | null; hasNegativeCoverage?: boolean; typecheckClean?: boolean }
 				| undefined;
 			if (details?.exitCode === 0) {
 				runState.verifiedSinceLastEdit = true;
 				if (details.hasNegativeCoverage) {
 					runState.negativeProbeVerified = true;
 				}
+				if (details.typecheckClean) {
+					runState.tsTypecheckPending = false;
+				}
 			}
-			return;
+			return undefined;
 		}
 
 		if (event.toolName === "adversarial_check" && !event.isError) {
@@ -654,7 +1062,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			if (details?.mode === "code_review" || runState.dirtyCodeFiles.size > 0) {
 				runState.adversarialCheckCount += 1;
 			}
-			return;
+			return undefined;
 		}
 
 		if (event.toolName === "bash" && !event.isError) {
@@ -662,7 +1070,16 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			if (isVerificationBashCommand(cmd)) {
 				runState.verifiedSinceLastEdit = true;
 			}
+			if (isRepoTestSuiteCommand(cmd)) {
+				runState.repoTestRunSeen = true;
+				runState.repoTestsPassedSinceLastEdit = true;
+				runState.postAdversarialEditPendingRetest = false;
+			}
+			if (isTsTypecheckCommand(cmd)) {
+				runState.tsTypecheckPending = false;
+			}
 		}
+		return undefined;
 	});
 
 	pi.on("agent_before_settle", (event) => {
@@ -687,17 +1104,17 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	});
 
 	// -------------------------------------------------------------------------
-	// 4. Tool: code_slice
+	// 5. Tool: code_slice (Single, Batch `symbols`, and Structural `outline`)
 	// -------------------------------------------------------------------------
 	pi.registerTool({
 		name: "code_slice",
 		label: "Code Slice",
 		description:
-			"Extract a focused, line-numbered symbol definition (function, method, class, struct, interface) together with file imports, enclosing class/struct state fields, and cross-workspace upstream caller windows.",
+			"Extract focused, line-numbered symbol definitions (`symbol` or batch `symbols: [...]`) with file imports, enclosing class/struct state fields, and cross-workspace upstream caller windows — OR pass `path` with `outline: true` (or without `symbol`) for a compact structural map of all classes, methods, functions, and line ranges in a large file.",
 		promptSnippet:
-			"Slice a function/method/class with its enclosing state and upstream caller sites across the workspace",
+			"Slice one or more functions/methods/classes with enclosing state & callers, or outline all declarations in a large file",
 		promptGuidelines: [
-			"Prefer `code_slice` before editing unfamiliar functions or methods so you inspect enclosing class state and upstream caller argument/return/exception contracts.",
+			"Prefer `code_slice` before editing unfamiliar or large (>300-line) files: use `code_slice(path='...', outline=true)` to map all classes/methods and line spans, or `code_slice(symbols=[...])` to pull exact method bodies with enclosing class state and upstream caller sites in one turn.",
 		],
 		annotations: {
 			readOnlyHint: true,
@@ -708,9 +1125,59 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		parameters: CODE_SLICE_PARAMS,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const maxCallerSites = Math.min(15, Math.max(0, Math.floor(params.maxCallerSites ?? 6)));
+			const batchList = Array.isArray(params.symbols)
+				? params.symbols.map((s) => s.trim()).filter(Boolean)
+				: [];
+			const singleSym = params.symbol?.trim() ?? "";
+
+			if ((params.outline === true || (!singleSym && batchList.length === 0)) && params.path?.trim()) {
+				const out = outlineFile(ctx.cwd, params.path.trim());
+				return {
+					content: [{ type: "text", text: out.formatted }],
+					details: {
+						mode: "outline",
+						found: out.found,
+						primaryFile: out.relPath,
+						symbolCount: out.entries.length,
+					},
+				};
+			}
+
+			const effectiveSymbols =
+				batchList.length > 0
+					? batchList
+					: singleSym.includes(",")
+						? singleSym
+								.split(",")
+								.map((s) => s.trim())
+								.filter(Boolean)
+						: singleSym
+							? [singleSym]
+							: [];
+
+			if (effectiveSymbols.length > 1) {
+				const batchRes = sliceSymbols({
+					cwd: ctx.cwd,
+					symbols: effectiveSymbols,
+					filePath: params.path,
+					includeCallers: params.includeCallers ?? true,
+					maxCallerSites,
+				});
+				return {
+					content: [{ type: "text", text: batchRes.formatted }],
+					details: {
+						mode: "batch",
+						found: batchRes.results.some((r) => r.found),
+						symbols: effectiveSymbols,
+						foundCount: batchRes.results.filter((r) => r.found).length,
+					},
+				};
+			}
+
+			const targetSymbol = effectiveSymbols[0] ?? "";
 			const res = sliceSymbol({
 				cwd: ctx.cwd,
-				symbol: params.symbol,
+				symbol: targetSymbol,
 				filePath: params.path,
 				includeCallers: params.includeCallers ?? true,
 				maxCallerSites,
@@ -718,6 +1185,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			return {
 				content: [{ type: "text", text: res.formatted }],
 				details: {
+					mode: "single",
 					found: res.found,
 					symbol: res.bareSymbol,
 					primaryFile: res.primary?.relPath ?? null,
@@ -728,18 +1196,18 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	});
 
 	// -------------------------------------------------------------------------
-	// 5. Tool: verify_probe
+	// 6. Tool: verify_probe
 	// -------------------------------------------------------------------------
 	pi.registerTool({
 		name: "verify_probe",
 		label: "Verify Probe",
 		description:
-			"Execute a self-contained verification script (`python`, `node` with native TypeScript `.mts` & relative `./src/...` imports, or `bash`) against the workspace root with automatic cleanup so zero untracked files remain in the repository.",
+			"Execute a self-contained verification script (`python`, `node` with native TypeScript `.ts`/`.tsx`, extensionless `./src/...` imports, `tsconfig.json` `paths`, and optional `checkTypes: true` `tsc --noEmit` verification, or `bash`) against the workspace root with automatic cleanup so zero untracked files remain in the repository.",
 		promptSnippet:
-			"Run an auto-cleaned Python, TypeScript/Node, or Bash verification script or brute-force oracle with zero repo residue",
+			"Run an auto-cleaned Python, TypeScript/Node (with optional tsc type-checking), or Bash verification script with zero repo residue",
 		promptGuidelines: [
-			"Prefer `verify_probe` (`python` or `node`, which natively runs TypeScript and `./src/...` imports) over writing scratch test files into the repo whenever testing hypotheses, brute-force small-N oracles, deep-copy/mutation isolation, or edge cases.",
-			"When verifying code changes with `verify_probe`, ALWAYS include negative & adversarial assertions alongside happy paths: invalid/malformed inputs (`try/except` or `assert.throws` checking exact error types), opt-out/disabled options (`false`/`None`), explicit-vs-implicit override/collision precedence, and empty/null/falsy/boundary inputs.",
+			"Prefer `verify_probe` (`python` or `node`, which natively runs TypeScript, extensionless `./src/...` imports, `tsconfig` `paths`, and `checkTypes: true` for `@ts-expect-error` / generic inference checks) over writing scratch test files into the repo.",
+			"When verifying code changes with `verify_probe`, ALWAYS include negative, conflict & backward-compatibility assertions alongside happy paths: invalid/malformed inputs (`try/except` or `assert.throws` checking exact error types), opt-out/disabled options (`false`/`None`), explicit-vs-implicit override/collision precedence, empty/null/chunk-boundary inputs, and legacy/default caller behavior (or small-N randomized brute-force differential fuzzing on standalone algorithmic tasks).",
 		],
 		annotations: {
 			readOnlyHint: false,
@@ -750,19 +1218,58 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const runtime = params.runtime as ProbeRuntime;
 			const cov = analyzeProbeNegativeCoverage(params.code, runtime);
+			const explicitCheckTypes = params.checkTypes === true;
+
 			const res = await runEphemeralProbe({
 				runtime,
 				code: params.code,
 				cwd: ctx.cwd,
 				timeoutMs: params.timeoutMs,
+				checkTypes: explicitCheckTypes,
 				signal,
 			});
 
+			let typecheckClean = Boolean(res.typecheck?.available && res.typecheck.passed);
 			let outputText = res.formatted;
+
+			// Non-blocking advisory TypeScript check on modified .ts/.tsx files when checkTypes wasn't explicitly set
+			if (
+				runtime === "node" &&
+				params.checkTypes === undefined &&
+				res.exitCode === 0 &&
+				runState.tsTypecheckPending
+			) {
+				const advTc = await runProbeTypecheck(ctx.cwd, undefined, 20_000, signal);
+				if (advTc.available) {
+					if (advTc.passed) {
+						typecheckClean = true;
+					} else if (advTc.output) {
+						const dirtyRelNames = [...runState.dirtyCodeFiles].map((f) =>
+							path.relative(ctx.cwd, path.resolve(ctx.cwd, f)),
+						);
+						const matchingLines = advTc.output
+							.split(/\r?\n/)
+							.filter((ln) => dirtyRelNames.some((rel) => rel && ln.includes(rel)));
+						if (matchingLines.length > 0) {
+							outputText +=
+								`\n\n[TypeScript Compile-Time Diagnostics in Modified Files] Runtime execution passed, but \`tsc --noEmit\` reported type errors in your modified TypeScript file(s):\n` +
+								matchingLines.slice(0, 15).join("\n");
+						} else {
+							// Errors are only in untouched pre-existing workspace files; don't block settlement on them
+							typecheckClean = true;
+						}
+					}
+				}
+			}
+
 			if (res.exitCode === 0 && runState.dirtyCodeFiles.size > 0 && !cov.hasNegativeCoverage) {
+				const standaloneHint = !runState.repoTestRunSeen
+					? " For standalone algorithmic tasks, compare against a small-N randomized brute-force oracle (`random` / `Math.random`) and verify maximum-N runtime."
+					: "";
 				outputText +=
-					"\n\n[Happy-Path-Only Probe Notice] This probe passed (`exitCode=0`) but only exercised positive assertions — no negative/rejection, opt-out flag (`false`/`None`), or empty/null boundary checks were detected. " +
-					"Make sure to also probe invalid/malformed inputs (expected exceptions/error codes), explicit-vs-implicit override/collision precedence, disabled options, and degenerate boundaries.";
+					"\n\n[Happy-Path-Only Probe Notice] This probe passed (`exitCode=0`) but only exercised positive assertions — no negative/rejection, opt-out flag (`false`/`None`), empty/null boundary, or randomized differential checks were detected. " +
+					"Make sure to also probe invalid/malformed inputs (expected exceptions/error codes), explicit-vs-implicit override/collision precedence, disabled options, and legacy/default backward-compatibility." +
+					standaloneHint;
 			}
 
 			return {
@@ -774,24 +1281,25 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					durationMs: res.durationMs,
 					hasNegativeCoverage: cov.hasNegativeCoverage,
 					negativeSignals: cov.signals,
+					typecheckClean,
 				},
 			};
 		},
 	});
 
 	// -------------------------------------------------------------------------
-	// 6. Tool: adversarial_check (Grounded 2-Stage Parallel Consensus + Arbitrator)
+	// 7. Tool: adversarial_check (KV-Prefix-Cache-Aligned Parallel Verification)
 	// -------------------------------------------------------------------------
 	pi.registerTool({
 		name: "adversarial_check",
 		label: "Adversarial Check",
 		description:
-			"Cross-verify a non-trivial deduction, mathematical/logical answer, or multi-file code fix via (1) an unanchored Blind Solver and (2) a Grounded Defect & Aliasing Verifier (which automatically inspects modified workspace files on disk), gated by a Specification Arbitrator to prevent false alarms. Always verify the full candidate in a single call rather than issuing multiple separate calls.",
+			"Cross-verify a non-trivial deduction, mathematical/logical answer, or multi-file code fix via KV-cache-aligned parallel verification: (1) Positive Completeness / Unanchored Blind Solver and (2) Negative-Path, Precedence & Legacy-Compatibility Breaker (inspecting all modified workspace files on disk), gated by a Specification Arbitrator to prevent false alarms and pass-to-pass regressions.",
 		promptSnippet:
-			"Cross-verify non-trivial reasoning or multi-file code fixes via blind re-derivation, grounded source-file audit, and specification arbitration",
+			"Cross-verify non-trivial reasoning or multi-file code fixes via parallel completeness + negative-path/regression audit and specification arbitration",
 		promptGuidelines: [
 			"When solving non-trivial logic, combinatorics, game-theory, or graph/number-theory reasoning without a direct brute-force `verify_probe`, ALWAYS cross-check your candidate answer with `adversarial_check(mode='reasoning')` before answering.",
-			"After implementing multi-file code fixes, call `adversarial_check(mode='code_review')` (which automatically inspects your modified files on disk) to catch missed shallow-copy/aliasing leaks, language type pitfalls, or cross-file caller contract mismatches.",
+			"After implementing multi-file code fixes and passing tests, call `adversarial_check(mode='code_review')` (which inspects all modified files on disk) to catch missed spec clauses, negative/precedence bugs, or legacy pass-to-pass regressions. If you edit code after `adversarial_check`, ALWAYS re-run existing project tests before finishing.",
 		],
 		annotations: {
 			readOnlyHint: true,
@@ -820,7 +1328,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				content: [
 					{
 						type: "text",
-						text: `Running grounded parallel verification (${autoMode}) on ${model.provider}/${model.id}...`,
+						text: `Running KV-aligned grounded parallel verification (${autoMode}) on ${model.provider}/${model.id}...`,
 					},
 				],
 				details: { status: "running", mode: autoMode },
@@ -897,62 +1405,62 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			const authoritativeSpec = buildAuthoritativeSpecification(params.problem, runState.activeUserPrompt);
 
 			let branch1Label: string;
-			let branch1System: string;
+			let sharedSystem: string;
 			let branch1User: string;
 			let branch2Label: string;
-			let branch2System: string;
 			let branch2User: string;
+			let buildArbUser: (b1: string, b2: string) => string;
 
 			if (autoMode === "code_review") {
 				branch1Label = "completeness-verifier";
-				branch1System =
-					"You are a grounded software completeness and contract verifier auditing actual workspace source files and unified diffs clause-by-clause against the Authoritative Specification.\n" +
-					"Check specifically for concrete, reproducible defects or omitted requirements in the actual code on disk:\n" +
-					"1. Omitted specification clauses: check every requirement, option/parameter combination, return field/type, formatting rule, and cross-file wiring in the Authoritative Specification against the actual code/diff.\n" +
-					"2. Shallow-vs-deep copy aliasing (`dict(x)` / `{...x}` / `slice()` leaving nested arrays/lists/dicts/Maps/Sets shared so caller or task mutations leak across runs or sibling callers).\n" +
-					"3. Cross-file caller/callee contract or export/type mismatches.\n" +
-					"STRICT ANTI-HALLUCINATION RULE: Do NOT invent speculative style nits or extra requirements not stated or implied by the specification. Only output `VERDICT: DEFECT_FOUND` if you can cite an unimplemented specification clause or construct a concrete input + line-level failure trace on the actual code.\n" +
-					"End with EITHER:\n`VERDICT: VERIFIED`\nOR:\n`VERDICT: DEFECT_FOUND`\n`WITNESS: <missing spec clause or concrete input + line-level failure trace>`";
-				branch1User =
-					`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n\n` +
-					`Candidate Solution:\n${params.candidateSolution.trim()}`;
-
 				branch2Label = "negative-path-breaker";
-				branch2System =
-					"You are an adversarial Negative-Path, Rejection & Precedence-Conflict Breaker auditing actual workspace source files and unified diffs against the Authoritative Specification.\n" +
-					"Ignore happy-path examples that already work. Hunt EXCLUSIVELY for concrete bugs in negative, rejection, override, collision, and boundary paths on the actual code on disk:\n" +
-					"1. Invalid, malformed, truncated, corrupt, or unexpected-type inputs: does the code raise/return the exact required exception, status code, or fallback, or does it silently accept invalid data / crash with the wrong error?\n" +
-					"2. Precedence, override & collision rules: when explicit user definitions, custom handlers/routes, existing fields/keys, or subclass overrides collide with implicit/default/flattened/inherited behavior, does the code enforce the exact winner/error rule required by the specification without clobbering or duplicating explicit entries?\n" +
-					"3. Opt-out / disabled flags & polarity toggles: what happens when boolean/config options are explicitly `false`/`False`/`None`/`undefined` or omitted — do extra fields/headers/metadata still leak into the output when disabled?\n" +
-					"4. Degenerate & language-trap boundaries: empty inputs (`''`, `[]`, `{}`), `null`/`None`/`undefined`, falsy `0`/`False` confused with missing values, Python `isinstance(True, int)` (`bool` subclassing `int`), multi-chunk stream splits mid-token/mid-delimiter, circular or non-standard objects, and unintended mutations/regressions on existing callers not using the new feature.\n" +
-					"STRICT ANTI-HALLUCINATION RULE: Do NOT invent requirements that contradict or go beyond the Authoritative Specification and existing codebase contracts. Only output `VERDICT: DEFECT_FOUND` if you can cite the violated specification rule/contract AND trace a concrete negative/conflict input line-by-line showing wrong behavior on the actual code.\n" +
-					"End with EITHER:\n`VERDICT: VERIFIED`\nOR:\n`VERDICT: DEFECT_FOUND`\n`NEGATIVE_WITNESS: <concrete negative/conflict input -> actual code output/error vs required output/error + file:line>`";
-				branch2User =
-					`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n\n` +
-					`Candidate Solution:\n${params.candidateSolution.trim()}`;
+				const built = buildCodeReviewPrompts(authoritativeSpec, fullContextSection, params.candidateSolution);
+				sharedSystem = built.sharedSystemPrompt;
+				branch1User = built.branch1User;
+				branch2User = built.branch2User;
+				buildArbUser = built.buildArbitratorUser;
 			} else {
 				branch1Label = "blind-solver";
-				branch1System =
-					"You are an independent first-principles solver. Solve the problem from scratch WITHOUT seeing any candidate answer. Verify small cases, parity/sign rules, and never assume 1/2 symmetry unless you exhibit an explicit constraint-preserving bijection that reverses the target condition. End with `INDEPENDENT_FINAL_ANSWER: <exact answer>` on its own line.";
-				branch1User = `Problem / Specification:\n${authoritativeSpec}${params.context?.trim() ? `\n\nSupporting Context:\n${params.context.trim()}` : ""}`;
-
 				branch2Label = "grounded-verifier";
-				branch2System =
-					"You are a rigorous mathematical and logical verifier.\n" +
-					"Check the Candidate Solution step-by-step for concrete errors:\n" +
-					"1. False symmetry assumptions (e.g., dividing by 2 for `f(a) < f(b)` when `a` and `b` have asymmetric forbidden sets or when 180-degree reversal preserves `<` instead of flipping it).\n" +
-					"2. Permutation sign / parity slips, inclusion-exclusion overlap miscounts, off-by-one boundaries, or misread quantifiers.\n" +
-					"3. Hidden assumptions in game-theory/graph constructions (verify small cases explicitly).\n" +
-					"Only reject if you find a genuine mathematical/logical flaw or counterexample.\n" +
-					"End with EITHER:\n`VERDICT: VERIFIED`\nOR:\n`VERDICT: DEFECT_FOUND`\n`WITNESS: <exact flaw or counterexample>`";
+				sharedSystem = SHARED_REASONING_SYSTEM_PROMPT;
+				const sharedProblemPrefix =
+					`Problem / Specification:\n${authoritativeSpec}` +
+					`${params.context?.trim() ? `\n\nSupporting Context:\n${params.context.trim()}` : ""}\n\n`;
+
+				// Blind solver stays 100% unanchored (never sees Candidate Solution) while sharing system + problem prefix
+				branch1User =
+					`${sharedProblemPrefix}` +
+					`=== YOUR ROLE: INDEPENDENT FIRST-PRINCIPLES SOLVER ===\n` +
+					`Solve the problem from scratch WITHOUT seeing any candidate answer. Verify small cases, parity/sign rules, and never assume 1/2 symmetry unless you exhibit an explicit constraint-preserving bijection that reverses the target condition. End with \`INDEPENDENT_FINAL_ANSWER: <exact answer>\` on its own line.`;
+
 				branch2User =
-					`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n\n` +
-					`Candidate Solution:\n${params.candidateSolution.trim()}`;
+					`${sharedProblemPrefix}` +
+					`Candidate Solution:\n${params.candidateSolution.trim()}\n\n` +
+					`=== YOUR ROLE: GROUNDED MATHEMATICAL & LOGICAL VERIFIER ===\n` +
+					`Check the Candidate Solution step-by-step for concrete errors:\n` +
+					`1. False symmetry assumptions (e.g., dividing by 2 for \`f(a) < f(b)\` when \`a\` and \`b\` have asymmetric forbidden sets or when reversal preserves \`<\` instead of flipping it).\n` +
+					`2. Permutation sign / parity slips, inclusion-exclusion overlap miscounts, off-by-one boundaries, or misread quantifiers.\n` +
+					`3. Hidden assumptions in game-theory/graph constructions (verify small cases explicitly).\n` +
+					`Only reject if you find a genuine mathematical/logical flaw or counterexample.\n` +
+					`End with EITHER:\n\`VERDICT: VERIFIED\`\nOR:\n\`VERDICT: DEFECT_FOUND\`\n\`WITNESS: <exact flaw or counterexample>\``;
+
+				buildArbUser = (b1: string, b2: string) =>
+					`${sharedProblemPrefix}` +
+					`Candidate Solution:\n${params.candidateSolution.trim()}\n\n` +
+					`Branch 1 (${branch1Label}) Output:\n${b1}\n\n` +
+					`Branch 2 (${branch2Label}) Output:\n${b2}\n\n` +
+					`=== YOUR ROLE: IMPARTIAL SPECIFICATION ARBITRATOR ===\n` +
+					`Compare the Candidate Solution and both verification branches strictly against the Problem / Specification. ` +
+					`If the Candidate Solution is mathematically/logically sound, output \`ARBITRATOR_DECISION: FALSE_ALARM_IGNORE\`. ` +
+					`If a genuine flaw or discrepancy is confirmed, output:\n` +
+					`\`ARBITRATOR_DECISION: CONFIRMED_DEFECT\`\n` +
+					`\`REQUIRED_CORRECTION: <exact corrected answer or derivation fix>\`\n` +
+					`\`NEGATIVE_PROBE_CASE: <small counterexample or verification check>\``;
 			}
 
 			const [branch1Res, branch2Res] = await Promise.all([
-				runBranch(branch1Label, branch1System, branch1User, autoMode === "code_review" ? 0.1 : 0.15),
-				runBranch(branch2Label, branch2System, branch2User, autoMode === "code_review" ? 0.15 : 0.1),
+				runBranch(branch1Label, sharedSystem, branch1User, autoMode === "code_review" ? 0.1 : 0.15),
+				runBranch(branch2Label, sharedSystem, branch2User, autoMode === "code_review" ? 0.15 : 0.1),
 			]);
 
 			const branch1Defect =
@@ -971,33 +1479,18 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			let confirmedDefect = false;
 
 			if (defectClaimed || reasoningMismatch) {
-				const arbSystem =
-					"You are an impartial Specification Arbitrator resolving findings from parallel verification branches against the Authoritative Problem / Specification and Actual Workspace Source Files.\n" +
-					"Rules:\n" +
-					"1. Test every claimed defect, negative-path counterexample, or discrepancy strictly against the Authoritative Problem / Specification and actual code lines on disk.\n" +
-					"2. REJECT false alarms: if the current code already handles the claimed input properly, OR if the verifier invented an extra requirement not supported by the Problem / Specification or existing codebase contracts, OR if the proposed change would break an existing requirement, output `ARBITRATOR_DECISION: FALSE_ALARM_IGNORE`.\n" +
-					"3. CONFIRM genuine bugs/omissions: if ANY claimed positive, negative-path, error-rejection, opt-out flag, override/collision precedence, or mathematical flaw is genuinely reproducible against the actual code under the specification, output:\n" +
-					"`ARBITRATOR_DECISION: CONFIRMED_DEFECT`\n" +
-					"`REQUIRED_CORRECTION: <exact minimal fix or corrected value>`\n" +
-					"`NEGATIVE_PROBE_CASE: <concrete failing negative/edge input and expected outcome/exception to verify with verify_probe>`";
-
-				const arbUser =
-					`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n\n` +
-					`Candidate Solution:\n${params.candidateSolution.trim()}\n\n` +
-					`Branch 1 (${branch1Label}) Output:\n${branch1Res.text}\n\n` +
-					`Branch 2 (${branch2Label}) Output:\n${branch2Res.text}`;
-
+				const arbUser = buildArbUser(branch1Res.text, branch2Res.text);
 				const arbEffort: ThinkingLevel | undefined = model.reasoning ? "high" : undefined;
-				const arbRes = await runBranch("spec-arbitrator", arbSystem, arbUser, 0.0, arbEffort, 95_000);
+				const arbRes = await runBranch("spec-arbitrator", sharedSystem, arbUser, 0.0, arbEffort, 95_000);
 				confirmedDefect = /\bARBITRATOR_DECISION:\s*CONFIRMED_DEFECT\b/i.test(arbRes.text);
 				arbitratorSection = `\n\n--- [3] Specification Arbitrator (${confirmedDefect ? "CONFIRMED_DEFECT" : "FALSE_ALARM_IGNORE"}) ---\n${arbRes.text}`;
 			}
 
 			const banner = confirmedDefect
-				? "STATUS: CONFIRMED_DEFECT — Reproduce/include `NEGATIVE_PROBE_CASE` in `verify_probe`, apply `REQUIRED_CORRECTION`, and confirm both negative/conflict probes and existing tests pass before finalizing."
+				? "STATUS: CONFIRMED_DEFECT — Reproduce `NEGATIVE_PROBE_CASE` in `verify_probe`, apply minimal `REQUIRED_CORRECTION`, and RE-RUN existing project tests to guarantee zero pass-to-pass (P2P) regressions before finalizing."
 				: defectClaimed || reasoningMismatch
 					? "STATUS: ARBITRATOR_DISMISSED_CRITIQUE (FALSE_ALARM_IGNORE) — Keep your verified solution; do NOT introduce speculative edits that could break existing passing requirements."
-					: "STATUS: VERIFIED_CLEAN — Parallel completeness and negative-path/proof audits agree with no defects found.";
+					: "STATUS: VERIFIED_CLEAN — Parallel completeness and negative-path/compatibility audits agree with no defects found.";
 
 			const header1 =
 				autoMode === "code_review"
@@ -1005,7 +1498,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					: "--- [1] Independent First-Principles Derivation ---";
 			const header2 =
 				autoMode === "code_review"
-					? `--- [2] Negative-Path & Precedence-Conflict Breaker (${branch2Defect ? "DEFECT_CLAIMED" : "VERIFIED"}) ---`
+					? `--- [2] Negative-Path, Precedence & Legacy-Compatibility Breaker (${branch2Defect ? "DEFECT_CLAIMED" : "VERIFIED"}) ---`
 					: `--- [2] Grounded Verifier (${branch2Defect ? "DEFECT_CLAIMED" : "VERIFIED"}) ---`;
 
 			const report =
@@ -1032,7 +1525,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	});
 
 	// -------------------------------------------------------------------------
-	// 7. Interactive Command: /qwen-boost
+	// 8. Interactive Command: /qwen-boost
 	// -------------------------------------------------------------------------
 	const updateFooterStatus = (ctx: ExtensionContext) => {
 		if (!ctx.hasUI) return;
@@ -1045,17 +1538,23 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("qwen-boost", {
-		description: "Inspect or toggle pi-qwen4-boost: /qwen-boost [status|on|off|guard-on|guard-off|force-on|force-off]",
+		description:
+			"Inspect or toggle pi-qwen4-boost: /qwen-boost [status|on|off|guard-on|guard-off|bash-guard-on|bash-guard-off|force-on|force-off]",
 		handler: async (args, ctx) => {
 			const sub = args.trim().toLowerCase() || "status";
 			if (sub === "on") config.enabled = true;
 			else if (sub === "off") config.enabled = false;
 			else if (sub === "guard-on") config.verifyGuard = true;
 			else if (sub === "guard-off") config.verifyGuard = false;
+			else if (sub === "bash-guard-on") config.bashGuard = true;
+			else if (sub === "bash-guard-off") config.bashGuard = false;
 			else if (sub === "force-on") config.forceAllModels = true;
 			else if (sub === "force-off") config.forceAllModels = false;
 			else if (sub !== "status") {
-				ctx.ui.notify("Usage: /qwen-boost [status|on|off|guard-on|guard-off|force-on|force-off]", "warning");
+				ctx.ui.notify(
+					"Usage: /qwen-boost [status|on|off|guard-on|guard-off|bash-guard-on|bash-guard-off|force-on|force-off]",
+					"warning",
+				);
 				return;
 			}
 
@@ -1064,7 +1563,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			const tokenGuardActive =
 				isBoostEnabled() && config.tokenGuard && shouldApplyTokenGuard(ctx.model, config.forceAllModels);
 			ctx.ui.notify(
-				`pi-qwen4-boost: enabled=${isBoostEnabled()}, tokenGuard=${tokenGuardActive}, verifyGuard=${config.verifyGuard}, model=${modelLabel}`,
+				`pi-qwen4-boost: enabled=${isBoostEnabled()}, tokenGuard=${tokenGuardActive}, verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
 				"info",
 			);
 		},
