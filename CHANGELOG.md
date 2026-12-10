@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.0
+
+- **Strict-Repo TypeScript Probe Isolation & Type-Only Import Elision (`src/probe-runner.ts`, `src/ts-probe-loader.mjs`)**:
+  - Overrides strict layout/emit/lint compiler options (`rootDir: "."`, `module: "ESNext"`, `moduleResolution: "bundler"`, `verbatimModuleSyntax: false`, `noUnusedLocals: false`, `noUnusedParameters: false`, `declaration: false`, `composite: false`) in ephemeral `.pi_verify_tsconfig_*.json` probe checks while preserving the project's base `tsconfig.json` strictness, eliminating spurious `TS6059` (file outside `rootDir`), `TS2835` (`node16` extensionless probe imports), `TS1484` (mixed type/value probe imports), and `TS6133` (unused probe locals) spirals.
+  - Upgraded `ts-probe-loader.mjs` to elide value-unused TypeScript `interface`/`type` imports via `ts.transpileModule` (`verbatimModuleSyntax: false`) so Node v22–v26 never crashes at ESM link time when probe scripts import types without `import type`.
+- **Cache-Safe Main-Agent Coding Temperature Guard (`before_provider_request` / `applyProviderRequestGuards`)**:
+  - Injects a low-variance `temperature: 0.6` default (configurable via `QWEN_BOOST_TEMP` or `/qwen-boost temp-off`) on main-agent turns where `temperature` is unset, preventing `temp=1.0` multi-turn drift while preserving explicit branch temperatures (`0.0` / `0.1` / `0.15`) and 100% KV prefix-cache stability.
+- **Pre-Existing `HEAD` Test-Mutation & Broad Test-Suite Guard (`inspectModifiedHeadTests`, `isBroadRepoTestCommand`, `evaluateSettlementGate`)**:
+  - Detects modifications or deletions of existing lines in tracked `HEAD` test files (without false positives on appended test functions or new test files), warning immediately on `edit`/`write` and flagging `HEAD` test mutations inside `adversarial_check` snapshots so agents never mask backward-compatibility (`P2P`) regressions by rewriting existing test expectations.
+  - Distinguishes narrow single-file/subdir/filtered test runs (`pytest tests/unit/...`, `pytest -k ...`, `vitest run foo.test.ts`) from broad full-suite runs (`pytest`, `stestr run`, `npm test`), requiring at least one broad suite check in Tier-1 settlement.
+- **Cross-Repo Parallel Touchpoint Discovery & Unanchored Completeness Auditor (`collectWorkspaceCodeSnapshot`, `buildCodeReviewPrompts`)**:
+  - Automatically scans unmodified production files via bounded `rg` (`git grep` fallback) for symbols touched in `git diff HEAD` plus derived sync/async twin names (`iter_*`/`aiter_*`, `read`/`aread`, `Sync*`/`Async*`), attaching a ranked `Cross-Repo Parallel Touchpoints` map and promoting top matching files into snapshot context.
+  - Moves `Candidate Solution` out of the shared KV prefix so `completeness-verifier` audits specification clauses and untouched parallel codepaths completely unanchored to the agent's self-report while keeping ~96% KV prefix-cache sharing across all 3 verification branches.
+- **Edit-Thrash Circuit Breaker (`evaluateEditThrash` / `tool_result`)**:
+  - Tracks per-file and cumulative edit counts since the last structural audit, injecting bounded `[Anti-Thrash Checkpoint]` interventions when single-file (`>= 9`) or cumulative (`>= 18`) trial-and-error edit loops occur.
+
 ## 0.5.0
 
 - **Zero-Dependency TypeScript/ESM Probe Loader & Compile-Time `tsc` Checking (`src/ts-probe-loader.mjs`, `src/probe-runner.ts`)**:

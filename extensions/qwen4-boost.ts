@@ -1,13 +1,14 @@
 /**
- * pi-qwen4-boost (v0.5)
+ * pi-qwen4-boost (v0.6)
  *
  * General reasoning & software-engineering accuracy booster for Qwen4-35B-A3B
  * and compact-active MoE reasoning models in @earendil-works/pi-coding-agent.
  *
  * Capabilities:
- * 1. Reasoning Output-Budget Guard (`before_provider_request`): prevents `<think>`
- *    starvation/truncation caused by 16k default `maxTokens` on OpenAI-compatible
- *    reasoning endpoints while keeping the prompt prefix 100% cache-stable.
+ * 1. Reasoning Output-Budget & Coding Temperature Guard (`before_provider_request`):
+ *    prevents `<think>` starvation/truncation caused by 16k default `maxTokens` and sets
+ *    a low-variance `0.6` default coding temperature when unset while keeping the prompt
+ *    prefix 100% cache-stable.
  * 2. Runaway `bash` Timeout & Child-Worker Memory Guard (`tool_call`): injects a
  *    safe per-command timeout (`90s` default, `180s` cap) so infinite loops cannot
  *    consume entire task budgets, and caps unscoped Jest/Vitest/thread pools (`--maxWorkers=2`)
@@ -17,15 +18,14 @@
  *    class state and cross-workspace caller windows.
  * 4. `verify_probe`: zero-residue ephemeral verification runner (`python` with `src/` +
  *    `$VIRTUAL_ENV` discovery, `node` with extensionless `.ts`/`.tsx`/`tsconfig` `paths` +
- *    optional/advisory `tsc --noEmit` type-checking, and `bash`) with negative-coverage
+ *    strict-repo-safe `tsc --noEmit` type-checking, and `bash`) with negative-coverage
  *    and randomized differential-oracle detection.
- * 5. `adversarial_check`: KV-prefix-cache-aligned parallel verification (`Positive Completeness`
- *    + `Negative-Path, Precedence & Legacy-Compatibility Breaker` in `code_review` mode, or
- *    `Blind Solver` + `Proof Verifier` in `reasoning` mode) with fair multi-file snapshot
- *    budgeting across all touched source files and a `Specification Arbitrator`.
- * 6. Two-Tier Negative-Path & Pass-to-Pass Regression Settlement Gate (`agent_before_settle`):
- *    blocks happy-path-only exits and requires re-running existing repo tests if late edits
- *    occur after `adversarial_check`.
+ * 5. `adversarial_check`: KV-prefix-cache-aligned parallel verification with unanchored
+ *    `Positive Completeness & Parallel-Touchpoint Verifier` + `Negative-Path, Precedence &
+ *    Legacy-Compatibility Breaker` (backed by automatic cross-repo parallel touchpoint
+ *    discovery and `HEAD` test-mutation auditing) gated by a `Specification Arbitrator`.
+ * 6. Two-Tier Negative-Path, Broad-Suite & Pass-to-Pass Regression Gate (`agent_before_settle`)
+ *    plus an Edit-Thrash Circuit Breaker (`tool_result`).
  */
 
 import { execFileSync } from "node:child_process";
@@ -40,6 +40,8 @@ import { outlineFile, sliceSymbol, sliceSymbols } from "../src/slice-engine.ts";
 interface BoostRuntimeConfig {
 	enabled: boolean;
 	tokenGuard: boolean;
+	tempGuard: boolean;
+	codingTemperature: number;
 	verifyGuard: boolean;
 	bashGuard: boolean;
 	forceAllModels: boolean;
@@ -54,10 +56,15 @@ export interface PerRunVerificationState {
 	activeUserPrompt: string;
 	repoTestRunSeen: boolean;
 	repoTestsPassedSinceLastEdit: boolean;
+	broadRepoTestsPassedSinceLastEdit: boolean;
 	postAdversarialEditPendingRetest: boolean;
 	tsTypecheckPending: boolean;
 	readOutlineHintsShown: number;
 	codeSliceUsed: boolean;
+	editCountsByFile: Map<string, number>;
+	editsSinceLastAudit: number;
+	thrashWarningCount: number;
+	warnedMutatedTestFiles: Set<string>;
 }
 
 export interface ProbeNegativeCoverage {
@@ -78,7 +85,7 @@ const READONLY_BASH_CMD_RE =
 	/^\s*(?:ls|pwd|cd|cat|head|tail|wc|nl|sed\s+-n|awk|find|grep|rg|fd|tree|stat|file|which|whereis|type|echo|printf|git\s+(?:status|diff|log|show|branch|rev-parse))\b/;
 
 const REPO_TEST_SUITE_CMD_RE =
-	/\b(?:pytest|py\.test|unittest|jest|vitest|mocha|ava|tap|tsd|cargo\s+test|go\s+test|ctest)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b/;
+	/\b(?:pytest|py\.test|unittest|stestr\s+run|tox|jest|vitest|mocha|ava|tap|tsd|cargo\s+test|go\s+test|ctest)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b/;
 
 const TS_TYPECHECK_CMD_RE =
 	/\btsc\b.*--noEmit\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:typecheck|type-check|check-types|build)\b/;
@@ -88,10 +95,12 @@ const TARGET_MODEL_HINT_RE =
 
 const DEFAULT_BASH_TIMEOUT_SEC = 90;
 const MAX_BASH_TIMEOUT_SEC = 180;
+const DEFAULT_CODING_TEMPERATURE = 0.6;
 
 const CORE_REASONING_GUIDELINES = [
 	"Before committing to a formula, deduction, or patch, pin exact input domains, ordering/tie-break rules, type/sign/rounding semantics, deep-vs-shallow mutation isolation, and degenerate boundary cases (0, 1, -1, empty, duplicates, extremes); never assume 1/2 symmetry without verifying an explicit constraint-preserving bijection.",
-	"Never verify only happy paths, and never break legacy callers: probe negative/rejection paths (invalid/malformed inputs and exact exception/error/status types), explicit-vs-implicit override/collision precedence, opt-out/disabled flags (`false`/`None`), boundary/chunk-split states, AND default/legacy backward-compatibility when new options or syntax are omitted via `verify_probe` without leaving untracked scratch files in the repository.",
+	"Before your first `edit` on a repository task, decompose every specification clause and locate ALL parallel touchpoints across the codebase (sync + async twins, sub-router/composition/schema forwarders, sibling backends/dialects/serializers, and public type exports) so no parallel codepath is left half-updated; NEVER weaken or rewrite pre-existing `HEAD` test assertions to mask a breaking change.",
+	"Never verify only happy paths, and never break legacy callers: probe negative/rejection paths (invalid/malformed inputs and exact exception/error/status types), explicit-vs-implicit override/collision precedence, opt-out/disabled flags (`false`/`None`), boundary/chunk-split states, AND default/legacy backward-compatibility via `verify_probe` without leaving untracked scratch files, and run the full repository test suite (including functional/integration directories, not just a single test file).",
 ];
 
 const SHARED_CODE_REVIEW_SYSTEM_PROMPT =
@@ -210,6 +219,65 @@ export function computeTargetMaxTokens(
 	return Math.min(desired, safeCeiling);
 }
 
+export function resolveDefaultCodingTemperature(): number {
+	const raw = process.env.QWEN_BOOST_TEMP;
+	if (raw !== undefined && raw.trim() !== "") {
+		const parsed = Number.parseFloat(raw);
+		if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2) {
+			return parsed;
+		}
+	}
+	return DEFAULT_CODING_TEMPERATURE;
+}
+
+export function applyProviderRequestGuards(
+	payload: Record<string, unknown>,
+	model: Model<Api> | undefined,
+	thinkingLevel: string | undefined,
+	options: {
+		tokenGuard?: boolean;
+		tempGuard?: boolean;
+		codingTemperature?: number;
+		forceAllModels?: boolean;
+	} = {},
+): Record<string, unknown> | undefined {
+	if (!shouldApplyTokenGuard(model, options.forceAllModels ?? false)) {
+		return undefined;
+	}
+
+	let mutated = false;
+	const next: Record<string, unknown> = { ...payload };
+
+	if (options.tokenGuard !== false) {
+		const targetMin = computeTargetMaxTokens(model, thinkingLevel, payload.reasoning_effort);
+		if (typeof next.max_tokens === "number" && next.max_tokens < targetMin) {
+			next.max_tokens = targetMin;
+			mutated = true;
+		}
+		if (typeof next.max_completion_tokens === "number" && next.max_completion_tokens < targetMin) {
+			next.max_completion_tokens = targetMin;
+			mutated = true;
+		}
+		if (
+			thinkingLevel === "xhigh" &&
+			next.reasoning_effort === "high" &&
+			(model?.provider === "basalt" || process.env.QWEN_BOOST_XHIGH === "1")
+		) {
+			next.reasoning_effort = "xhigh";
+			mutated = true;
+		}
+	}
+
+	// Set low-variance coding temperature on main agent turns when omitted, without ever
+	// overriding explicit temperatures (such as 0.0 / 0.1 / 0.15 in adversarial_check).
+	if (options.tempGuard !== false && next.temperature === undefined) {
+		next.temperature = options.codingTemperature ?? DEFAULT_CODING_TEMPERATURE;
+		mutated = true;
+	}
+
+	return mutated ? next : undefined;
+}
+
 export function isVerificationBashCommand(command: string): boolean {
 	const trimmed = command.trim();
 	if (!trimmed) return false;
@@ -223,6 +291,63 @@ export function isVerificationBashCommand(command: string): boolean {
 
 export function isRepoTestSuiteCommand(command: string): boolean {
 	return REPO_TEST_SUITE_CMD_RE.test(command);
+}
+
+export function isBroadRepoTestCommand(command: string): boolean {
+	if (!isRepoTestSuiteCommand(command)) return false;
+	const segments = command
+		.split(/&&|\|\||;/)
+		.map((s) => (s.split("|")[0] ?? "").trim())
+		.filter(Boolean);
+	for (const seg of segments) {
+		if (!REPO_TEST_SUITE_CMD_RE.test(seg)) continue;
+		if (/(?:^|\s)(?:-k|-t|--testNamePattern|--grep)(?:\s|=)/.test(seg)) {
+			continue;
+		}
+		const tokens = seg
+			.replace(/\d*>&\d+/g, " ")
+			.split(/\s+/)
+			.filter(Boolean);
+		const runnerIdx = tokens.findIndex((tok) =>
+			/^(?:pytest|py\.test|unittest|stestr|tox|jest|vitest|mocha|ava|tap|tsd|cargo|go|ctest|npm|pnpm|yarn|bun)$/i.test(
+				path.basename(tok),
+			),
+		);
+		const argTokens = runnerIdx >= 0 ? tokens.slice(runnerIdx + 1) : tokens;
+		const hasNarrowFileArg = argTokens.some(
+			(tok) =>
+				!tok.startsWith("-") &&
+				!tok.includes("node_modules") &&
+				/\.(?:py|ts|tsx|js|jsx|mjs|cjs|rs|go)$/i.test(tok),
+		);
+		const hasScopedSubdirArg = argTokens.some(
+			(tok) =>
+				!tok.startsWith("-") &&
+				/^\.?\/?(?:tests?|__tests__|specs?)\/[A-Za-z0-9_.-]+/i.test(tok),
+		);
+		if (!hasNarrowFileArg && !hasScopedSubdirArg) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function evaluateEditThrash(
+	relPath: string,
+	fileEditCount: number,
+	editsSinceLastAudit: number,
+	thrashWarningCount: number,
+): string | null {
+	if (thrashWarningCount >= 2) return null;
+	const hitTier1 = thrashWarningCount === 0 && (fileEditCount >= 9 || editsSinceLastAudit >= 18);
+	const hitTier2 = thrashWarningCount === 1 && (fileEditCount >= 18 || editsSinceLastAudit >= 32);
+	if (!hitTier1 && !hitTier2) return null;
+	return (
+		`[Anti-Thrash Checkpoint] You have applied ${fileEditCount} edits to \`${relPath}\` (${editsSinceLastAudit} total edits since your last structural audit). ` +
+		`Stop incremental trial-and-error patching: 1) Run \`git diff HEAD -- ${relPath}\` (or \`code_slice\`) to inspect cumulative changes against \`HEAD\`, ` +
+		`2) Re-check exact specification, type, and caller contracts from first principles rather than layering workarounds, and ` +
+		`3) Run \`verify_probe\` or \`adversarial_check(mode="code_review")\` before making further edits.`
+	);
 }
 
 export function isTsTypecheckCommand(command: string): boolean {
@@ -360,8 +485,10 @@ export interface SettlementGateInput {
 	settleGuardCount: number;
 	repoTestRunSeen?: boolean;
 	repoTestsPassedSinceLastEdit?: boolean;
+	broadRepoTestsPassedSinceLastEdit?: boolean;
 	postAdversarialEditPendingRetest?: boolean;
 	tsTypecheckPending?: boolean;
+	mutatedHeadTestFiles?: string[];
 }
 
 export function evaluateSettlementGate(
@@ -381,6 +508,11 @@ export function evaluateSettlementGate(
 	}
 
 	const modifiedList = Array.from(state.dirtyCodeFiles).slice(0, 6).join(", ");
+	const mutatedTests = state.mutatedHeadTestFiles ?? [];
+	const testIntegritySuffix =
+		mutatedTests.length > 0
+			? ` WARNING: Pre-existing tracked HEAD test file(s) (${mutatedTests.slice(0, 4).join(", ")}) have modified/removed lines — verify via \`git diff HEAD\` that no pre-existing HEAD test assertion was altered to mask a pass-to-pass regression (external CI evaluates against pristine HEAD tests).`
+			: "";
 
 	if (state.settleGuardCount === 1 && state.postAdversarialEditPendingRetest) {
 		const reasons: string[] = ["post_audit_edit_untested"];
@@ -393,7 +525,7 @@ export function evaluateSettlementGate(
 			missingReasons: reasons,
 			promptMessage:
 				`[Post-Audit Pass-to-Pass Regression Gate] Source file(s) (${modifiedList}) were modified AFTER \`adversarial_check\` without re-running existing project tests. ` +
-				`Late negative-path edits frequently break pre-existing default/legacy behavior: re-run the project's existing test suite${tsClause} now and fix any regression before concluding.`,
+				`Late negative-path edits frequently break pre-existing default/legacy behavior: re-run the project's full existing test suite${tsClause} now and fix any regression before concluding.${testIntegritySuffix}`,
 		};
 	}
 
@@ -409,6 +541,8 @@ export function evaluateSettlementGate(
 	}
 	if (state.repoTestRunSeen && state.repoTestsPassedSinceLastEdit === false) {
 		missingReasons.push("missing_repo_regression_test");
+	} else if (state.repoTestRunSeen && state.broadRepoTestsPassedSinceLastEdit === false) {
+		missingReasons.push("missing_broad_repo_test");
 	}
 	if (state.tsTypecheckPending) {
 		missingReasons.push("missing_ts_typecheck");
@@ -430,21 +564,24 @@ export function evaluateSettlementGate(
 			"Verify compile-time TypeScript types via `verify_probe(runtime='node', checkTypes=true, ...)` or `tsc --noEmit` so generic inference and overload signatures compile cleanly.",
 		);
 	}
-	if (state.repoTestRunSeen && state.repoTestsPassedSinceLastEdit === false) {
+	if (
+		state.repoTestRunSeen &&
+		(state.repoTestsPassedSinceLastEdit === false || state.broadRepoTestsPassedSinceLastEdit === false)
+	) {
 		requiredSteps.push(
-			"Re-run the repository's existing test suite after your latest edit to guarantee zero pass-to-pass (P2P) regressions.",
+			"Run the repository's FULL existing test suite (e.g. top-level `pytest` / `stestr run` / `npm test`, including functional & integration test directories rather than only a single test file) to guarantee zero pass-to-pass (P2P) regressions.",
 		);
 	}
 	if (state.adversarialCheckCount < 1) {
 		requiredSteps.push(
-			"Call `adversarial_check(mode='code_review')` to run parallel positive-completeness and negative-path/backward-compatibility verification against your actual modified files on disk.",
+			"Call `adversarial_check(mode='code_review')` to run parallel positive-completeness/twin-codepath and negative-path/backward-compatibility verification against your actual modified files on disk.",
 		);
 	}
 
 	const numbered = requiredSteps.map((s, idx) => `${idx + 1}. ${s}`).join(" ");
 	const promptMessage =
 		`[Negative-Path & Specification Gate] Modified source file(s) (${modifiedList}) currently lack complete verification (${missingReasons.join(", ")}). ` +
-		`Before concluding: ${numbered} Fix any discovered failure and confirm existing project tests pass.`;
+		`Before concluding: ${numbered} Fix any discovered failure and confirm existing project tests pass.${testIntegritySuffix}`;
 
 	return {
 		shouldBlock: true,
@@ -569,6 +706,319 @@ function truncateBlockPreservingDiff(bodyText: string, maxChars: number): string
 	return `${bodyText.slice(0, head)}\n... [${bodyText.length - head - tail} chars omitted] ...\n${bodyText.slice(bodyText.length - tail)}`;
 }
 
+export interface HeadTestMutation {
+	relPath: string;
+	removedLines: string[];
+	diffExcerpt: string;
+}
+
+export function inspectModifiedHeadTests(cwd: string): HeadTestMutation[] {
+	const isGitRepo = runGitQuiet(cwd, ["rev-parse", "--is-inside-work-tree"])?.trim() === "true";
+	if (!isGitRepo) return [];
+	const changedOut = runGitQuiet(cwd, ["diff", "HEAD", "--name-only", "--diff-filter=MD"]);
+	if (!changedOut) return [];
+
+	const PURE_COMMENT_OR_IMPORT_RE =
+		/^(?:#|\/\/|\/\*|\*|\*\/|import\s+|from\s+[A-Za-z0-9_.]+\s+import\s+|export\s+\{)/;
+
+	const mutations: HeadTestMutation[] = [];
+	for (const rawRel of changedOut.split(/\r?\n/)) {
+		const relPath = rawRel.trim();
+		if (
+			!relPath ||
+			!TEST_FILE_PATH_RE.test(relPath) ||
+			DOC_ONLY_FILE_RE.test(relPath) ||
+			LOCK_OR_GENERATED_FILE_RE.test(relPath) ||
+			isIgnoredProbeFile(relPath)
+		) {
+			continue;
+		}
+		const diffZero = runGitQuiet(cwd, ["diff", "HEAD", "-U0", "--", relPath]) ?? "";
+		if (!diffZero.trim()) continue;
+
+		const removedLines: string[] = [];
+		for (const line of diffZero.split(/\r?\n/)) {
+			if (!line.startsWith("-") || line.startsWith("---")) continue;
+			const body = line.slice(1).trim();
+			if (!body || PURE_COMMENT_OR_IMPORT_RE.test(body)) continue;
+			if (/^[()[\]{},;]+$/.test(body)) continue;
+			removedLines.push(body);
+		}
+		if (removedLines.length > 0) {
+			const diffContext = runGitQuiet(cwd, ["diff", "HEAD", "-U2", "--", relPath])?.trim() ?? diffZero.trim();
+			mutations.push({
+				relPath,
+				removedLines: removedLines.slice(0, 6),
+				diffExcerpt: diffContext.slice(0, 2200),
+			});
+		}
+	}
+	return mutations;
+}
+
+const TOUCHPOINT_NOISE_IDENTIFIERS = new Set([
+	"self",
+	"this",
+	"super",
+	"cls",
+	"args",
+	"kwargs",
+	"return",
+	"value",
+	"values",
+	"result",
+	"results",
+	"item",
+	"items",
+	"data",
+	"name",
+	"type",
+	"types",
+	"true",
+	"false",
+	"True",
+	"False",
+	"None",
+	"null",
+	"undefined",
+	"string",
+	"number",
+	"boolean",
+	"object",
+	"Record",
+	"Array",
+	"Promise",
+	"Error",
+	"ValueError",
+	"TypeError",
+	"KeyError",
+	"RuntimeError",
+	"index",
+	"length",
+	"count",
+	"input",
+	"output",
+	"default",
+	"init",
+	"__init__",
+	"constructor",
+	"toString",
+	"from",
+	"import",
+	"export",
+	"const",
+	"async",
+	"await",
+	"function",
+	"class",
+	"interface",
+	"options",
+	"config",
+	"params",
+]);
+
+function deriveParallelTwinSymbols(sym: string): string[] {
+	const twins: string[] = [];
+	if (/^iter_[A-Za-z0-9_]+$/.test(sym)) twins.push(`a${sym}`);
+	else if (/^aiter_[A-Za-z0-9_]+$/.test(sym)) twins.push(sym.slice(1));
+	else if (/^(?:read|write|send|close|open|connect)(?:_[A-Za-z0-9_]+)?$/.test(sym)) twins.push(`a${sym}`);
+	else if (/^a(?:read|write|send|close|open|connect)(?:_[A-Za-z0-9_]+)?$/.test(sym)) twins.push(sym.slice(1));
+	else if (sym === "__iter__") twins.push("__aiter__");
+	else if (sym === "__aiter__") twins.push("__iter__");
+	else if (sym === "__enter__") twins.push("__aenter__");
+	else if (sym === "__aenter__") twins.push("__enter__");
+	else if (/^Async[A-Z]\w*$/.test(sym)) twins.push(sym.slice(5), `Sync${sym.slice(5)}`);
+	else if (/^Sync[A-Z]\w*$/.test(sym)) twins.push(sym.slice(4), `Async${sym.slice(4)}`);
+	else if (/^[A-Z]\w*Async$/.test(sym)) twins.push(sym.slice(0, -5), `${sym.slice(0, -5)}Sync`);
+	else if (/^[A-Z]\w*Sync$/.test(sym)) twins.push(sym.slice(0, -4), `${sym.slice(0, -4)}Async`);
+	return twins;
+}
+
+function discoverCrossRepoTouchpoints(
+	cwd: string,
+	dirtyProdFiles: string[],
+	effectiveDirtyAbs: ReadonlySet<string>,
+	isGitRepo: boolean,
+): { formattedBlock: string; topAbsFiles: string[] } {
+	if (dirtyProdFiles.length === 0) {
+		return { formattedBlock: "", topAbsFiles: [] };
+	}
+
+	const candidateSyms = new Set<string>();
+	const addSym = (raw: string | undefined) => {
+		const s = (raw ?? "").trim();
+		if (
+			s.length >= 3 &&
+			s.length <= 48 &&
+			/^[A-Za-z_][A-Za-z0-9_]*$/.test(s) &&
+			!TOUCHPOINT_NOISE_IDENTIFIERS.has(s)
+		) {
+			candidateSyms.add(s);
+			for (const twin of deriveParallelTwinSymbols(s)) {
+				if (!TOUCHPOINT_NOISE_IDENTIFIERS.has(twin)) candidateSyms.add(twin);
+			}
+		}
+	};
+
+	const dirtyRels = dirtyProdFiles.map((a) => path.relative(cwd, a));
+	const diffZero = isGitRepo ? runGitQuiet(cwd, ["diff", "HEAD", "-U0", "--", ...dirtyRels]) ?? "" : "";
+
+	if (diffZero) {
+		const hunkHeaderRe =
+			/^@@\s+[^\n]+?\s+@@\s*(?:export\s+)?(?:async\s+)?(?:def|class|function|interface|type)\s+([A-Za-z_][A-Za-z0-9_]{2,})/gm;
+		const declLineRe =
+			/^[+-]\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:public\s+|private\s+|protected\s+|static\s+|readonly\s+|abstract\s+)*(?:def|class|function|interface|type)\s+([A-Za-z_][A-Za-z0-9_]{2,})/gm;
+		const methodLineRe =
+			/^[+-]\s*(?:async\s+|public\s+|private\s+|protected\s+|static\s+)+([A-Za-z_][A-Za-z0-9_]{2,})\s*[<(]/gm;
+		const attrLineRe =
+			/^\+.*?\b(?:self|this|meta|dialect|router|config|options|settings)\.([A-Za-z_][A-Za-z0-9_]{3,})\b/gm;
+		const kwParamRe = /^\+\s*([a-z_][a-z0-9_]{4,})\s*(?::\s*[^=,\n]+)?\s*=/gm;
+
+		for (const re of [hunkHeaderRe, declLineRe, methodLineRe, attrLineRe, kwParamRe]) {
+			let m: RegExpExecArray | null;
+			while ((m = re.exec(diffZero)) !== null) {
+				addSym(m[1]);
+				if (candidateSyms.size >= 12) break;
+			}
+			if (candidateSyms.size >= 12) break;
+		}
+	}
+
+	if (candidateSyms.size < 4) {
+		const fileDeclRe =
+			/^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:def|class|function|interface)\s+([A-Za-z_][A-Za-z0-9_]{2,})/gm;
+		for (const abs of dirtyProdFiles) {
+			try {
+				const text = fs.readFileSync(abs, "utf8").slice(0, 16000);
+				let m: RegExpExecArray | null;
+				while ((m = fileDeclRe.exec(text)) !== null) {
+					addSym(m[1]);
+					if (candidateSyms.size >= 10) break;
+				}
+			} catch {
+				// ignore
+			}
+			if (candidateSyms.size >= 10) break;
+		}
+	}
+
+	const symbols = [...candidateSyms].slice(0, 10);
+	if (symbols.length === 0) {
+		return { formattedBlock: "", topAbsFiles: [] };
+	}
+
+	const pattern = `\\b(?:${symbols.join("|")})\\b`;
+	let searchOut: string | null = null;
+	try {
+		searchOut = execFileSync(
+			"rg",
+			[
+				"-n",
+				"--no-heading",
+				"--color",
+				"never",
+				"--max-count",
+				"6",
+				"--max-filesize",
+				"512K",
+				"-g",
+				"!**/{node_modules,dist,build,coverage,.git,__pycache__,.venv,venv,.tox}/**",
+				"-e",
+				pattern,
+				".",
+			],
+			{
+				cwd,
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "ignore"],
+				timeout: 1800,
+				maxBuffer: 2 * 1024 * 1024,
+			},
+		);
+	} catch (err: unknown) {
+		if (err && typeof err === "object" && "stdout" in err && typeof (err as { stdout?: unknown }).stdout === "string") {
+			searchOut = (err as { stdout: string }).stdout;
+		} else if (isGitRepo) {
+			searchOut = runGitQuiet(cwd, ["grep", "-n", "-E", pattern]);
+		}
+	}
+
+	if (!searchOut || !searchOut.trim()) {
+		return { formattedBlock: "", topAbsFiles: [] };
+	}
+
+	const dirtyDirs = new Set(dirtyProdFiles.map((a) => path.dirname(a)));
+	const byFile = new Map<
+		string,
+		{ abs: string; matchedSyms: Set<string>; snippets: string[]; sameDir: boolean }
+	>();
+	const CODE_EXT_RE = /\.(?:py|ts|tsx|js|jsx|mjs|cjs|rs|go|java|c|cpp|h|hpp)$/i;
+
+	for (const rawLine of searchOut.split(/\r?\n/)) {
+		const m = /^(.+?):(\d+):(.*)$/.exec(rawLine);
+		if (!m) continue;
+		const relPath = (m[1] ?? "").replace(/^\.[\\/]/, "").trim();
+		const lineNo = m[2] ?? "1";
+		const snippet = (m[3] ?? "").trim();
+		if (
+			!relPath ||
+			!CODE_EXT_RE.test(relPath) ||
+			TEST_FILE_PATH_RE.test(relPath) ||
+			DOC_ONLY_FILE_RE.test(relPath) ||
+			LOCK_OR_GENERATED_FILE_RE.test(relPath) ||
+			isIgnoredProbeFile(relPath)
+		) {
+			continue;
+		}
+		const abs = path.resolve(cwd, relPath);
+		if (effectiveDirtyAbs.has(abs)) continue;
+
+		let entry = byFile.get(relPath);
+		if (!entry) {
+			entry = {
+				abs,
+				matchedSyms: new Set<string>(),
+				snippets: [],
+				sameDir: dirtyDirs.has(path.dirname(abs)),
+			};
+			byFile.set(relPath, entry);
+		}
+		for (const sym of symbols) {
+			if (snippet.includes(sym)) entry.matchedSyms.add(sym);
+		}
+		if (entry.snippets.length < 3 && snippet) {
+			entry.snippets.push(`    L${lineNo}: ${snippet.slice(0, 140)}`);
+		}
+	}
+
+	if (byFile.size === 0) {
+		return { formattedBlock: "", topAbsFiles: [] };
+	}
+
+	const ranked = [...byFile.entries()].sort((a, b) => {
+		const scoreA = a[1].matchedSyms.size * 10 + (a[1].sameDir ? 3 : 0) + a[1].snippets.length;
+		const scoreB = b[1].matchedSyms.size * 10 + (b[1].sameDir ? 3 : 0) + b[1].snippets.length;
+		return scoreB - scoreA || a[0].localeCompare(b[0]);
+	});
+
+	const lines: string[] = [
+		`=== Cross-Repo Parallel Touchpoints (${Math.min(8, ranked.length)} unmodified production file(s) referencing touched/twin symbols: ${symbols.slice(0, 8).join(", ")}) ===`,
+	];
+	for (const [relPath, info] of ranked.slice(0, 8)) {
+		lines.push(`  [unmodified-touchpoint] ${relPath} (matches: ${[...info.matchedSyms].join(", ")})`);
+		for (const snip of info.snippets) {
+			lines.push(snip);
+		}
+	}
+	const formattedBlock = lines.join("\n").slice(0, 2600);
+	const topAbsFiles = ranked
+		.slice(0, 4)
+		.map(([, info]) => info.abs)
+		.filter((abs) => fs.existsSync(abs));
+
+	return { formattedBlock, topAbsFiles };
+}
+
 export function collectWorkspaceCodeSnapshot(
 	cwd: string,
 	dirtyFiles: ReadonlySet<string>,
@@ -627,8 +1077,17 @@ export function collectWorkspaceCodeSnapshot(
 		else dirtyProdFiles.push(abs);
 	}
 
+	const touchpoints = discoverCrossRepoTouchpoints(cwd, dirtyProdFiles, effectiveDirtyAbs, isGitRepo);
+	const mutatedHeadTests = isGitRepo ? inspectModifiedHeadTests(cwd) : [];
+
 	const siblingFiles: string[] = [];
 	const seen = new Set<string>([...dirtyProdFiles, ...dirtyTestFiles]);
+	for (const tpAbs of touchpoints.topAbsFiles) {
+		if (!seen.has(tpAbs)) {
+			seen.add(tpAbs);
+			siblingFiles.push(tpAbs);
+		}
+	}
 	for (const abs of dirtyProdFiles) {
 		if (seen.size >= 12) break;
 		const dir = path.dirname(abs);
@@ -667,6 +1126,16 @@ export function collectWorkspaceCodeSnapshot(
 		const diffStat = isGitRepo ? runGitQuiet(cwd, ["diff", "--stat", "HEAD"])?.trim() : "";
 		if (diffStat) {
 			manifestLines.push("--- git diff --stat HEAD ---", diffStat.slice(0, 1800));
+		}
+		if (mutatedHeadTests.length > 0) {
+			manifestLines.push(
+				"=== WARNING: Pre-Existing Tracked HEAD Test Lines Modified/Removed ===",
+				"External CI/regression suites evaluate against pristine HEAD tests. Verify whether any removed/changed HEAD assertion below is masking a backward-compatibility (P2P) regression:",
+				...mutatedHeadTests.map((m) => `--- ${m.relPath} ---\n${m.diffExcerpt.slice(0, 1100)}`),
+			);
+		}
+		if (touchpoints.formattedBlock) {
+			manifestLines.push(touchpoints.formattedBlock);
 		}
 		const manifestBlock = manifestLines.join("\n");
 		chunks.push(manifestBlock);
@@ -779,45 +1248,50 @@ export function buildCodeReviewPrompts(
 	branch2User: string;
 	buildArbitratorUser: (branch1Text: string, branch2Text: string) => string;
 } {
+	// Keep `Candidate Solution` OUT of the shared prefix so Branch 1 (`completeness-verifier`)
+	// remains 100% unanchored to the agent's self-summary while Branch 1, Branch 2, and
+	// Arbitrator still share ~96% of prompt tokens (Problem + Workspace Files + Touchpoints) in KV cache!
 	const sharedArtifactPrefix =
 		`=== SHARED VERIFICATION ARTIFACT ===\n` +
-		`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n\n` +
-		`Candidate Solution:\n${candidateSolution.trim()}\n` +
+		`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n` +
 		`=== END SHARED VERIFICATION ARTIFACT ===\n\n`;
+
+	const candBlock = `Agent Candidate Summary:\n${candidateSolution.trim()}\n\n`;
 
 	const branch1User =
 		`${sharedArtifactPrefix}` +
-		`=== YOUR AUDIT ROLE: POSITIVE COMPLETENESS & CONTRACT VERIFIER ===\n` +
-		`Audit the actual workspace source files and unified diffs clause-by-clause against the Problem / Specification:\n` +
-		`1. Omitted specification clauses: check every requirement, option/parameter combination, return field/type, formatting rule, and cross-file export/wiring in the specification against the actual code/diff.\n` +
-		`2. Shallow-vs-deep copy aliasing (\`dict(x)\` / \`{...x}\` / \`slice()\` leaving nested arrays/lists/dicts/Maps/Sets shared so caller mutations leak across runs).\n` +
-		`3. Cross-file caller/callee contract, generic type signature, or export mismatches.\n` +
-		`STRICT ANTI-HALLUCINATION RULE: Do NOT invent style nits or extra requirements not stated or implied by the specification. Only output \`VERDICT: DEFECT_FOUND\` if you can cite an unimplemented specification clause or construct a concrete input + line-level failure trace on the actual code.\n` +
-		`End with EITHER:\n\`VERDICT: VERIFIED\`\nOR:\n\`VERDICT: DEFECT_FOUND\`\n\`WITNESS: <missing spec clause or concrete input + line-level failure trace>\``;
+		`=== YOUR AUDIT ROLE: UNANCHORED COMPLETENESS & PARALLEL-TOUCHPOINT VERIFIER ===\n` +
+		`Audit the actual workspace source files, unified diffs, and Cross-Repo Parallel Touchpoints clause-by-clause against the Problem / Specification (without relying on any self-report):\n` +
+		`1. Omitted specification clauses: verify every requirement, option/parameter combination, return field/type, formatting rule, and error contract in the specification against the actual code/diff.\n` +
+		`2. Missed parallel / twin codepaths: inspect the Cross-Repo Parallel Touchpoints and sibling files for any untouched twin implementation that also needs the fix — including sync vs async pairs (\`iter_*\`/\`aiter_*\`, \`Client\`/\`AsyncClient\`), sub-router/composition/schema forwarders (\`include_router\`, nested mounts, OpenAPI/schema builders), sibling serialization dialects/mixins/adapters, and public barrel/type exports.\n` +
+		`3. Shallow-vs-deep copy aliasing (\`dict(x)\` / \`{...x}\` / \`slice()\` leaving nested arrays/lists/dicts/Maps/Sets shared) and cross-file caller/callee or TypeScript generic signature mismatches.\n` +
+		`4. Pre-existing HEAD test integrity: if the manifest warns that pre-existing tracked \`HEAD\` test assertions were altered/removed, verify whether production code broke an existing contract that pristine \`HEAD\` tests expect.\n` +
+		`STRICT ANTI-HALLUCINATION RULE: Do NOT invent style nits or extra requirements not stated or implied by the specification and existing codebase contracts. Only output \`VERDICT: DEFECT_FOUND\` if you can cite an unimplemented specification clause, an untouched parallel codepath, or construct a concrete input + line-level failure trace.\n` +
+		`End with EITHER:\n\`VERDICT: VERIFIED\`\nOR:\n\`VERDICT: DEFECT_FOUND\`\n\`WITNESS: <missing spec clause / untouched parallel file:symbol / concrete input + line-level failure trace>\``;
 
 	const branch2User =
-		`${sharedArtifactPrefix}` +
+		`${sharedArtifactPrefix}${candBlock}` +
 		`=== YOUR AUDIT ROLE: NEGATIVE-PATH, PRECEDENCE & LEGACY-COMPATIBILITY BREAKER ===\n` +
 		`Ignore happy-path examples that already work. Hunt EXCLUSIVELY for concrete bugs in negative, rejection, override, boundary, AND pass-to-pass backward-compatibility paths on the actual code on disk:\n` +
 		`1. Invalid, malformed, truncated, corrupt, or unexpected-type inputs: does the code raise/return the exact required exception, status code, or fallback when required by the specification?\n` +
 		`2. Precedence, override & collision rules: when explicit user definitions, custom handlers/routes, existing fields/keys, or subclass overrides collide with implicit/default/flattened/inherited behavior, does the code enforce the exact winner/error rule without clobbering or duplicating explicit entries?\n` +
 		`3. Opt-out / disabled flags & polarity toggles: when boolean/config options are explicitly \`false\`/\`False\`/\`None\`/\`undefined\` or omitted, do extra fields/headers/metadata still leak into the output?\n` +
 		`4. Degenerate & language-trap boundaries: empty inputs (\`''\`, \`[]\`, \`{}\`), \`null\`/\`None\`/\`undefined\`, falsy \`0\`/\`False\` confused with missing values, Python \`isinstance(True, int)\`, multi-chunk stream splits mid-token/mid-delimiter (ensuring buffer progress with zero infinite loops), and circular/non-standard objects.\n` +
-		`5. Pass-to-Pass (P2P) Legacy Backward-Compatibility: when new directives/options/syntax are NOT used — or when pre-existing legacy syntax/comments/inputs appear — does behavior remain 100% backward-compatible with \`HEAD\` without over-eagerly raising errors on legacy inputs?\n` +
+		`5. Pass-to-Pass (P2P) Legacy Backward-Compatibility & Pristine HEAD Tests: when new directives/options/syntax are NOT used — or when pre-existing legacy syntax/comments/inputs appear — does behavior remain 100% backward-compatible with \`HEAD\` (including passing pristine \`HEAD\` test assertions without weakening existing tests)?\n` +
 		`STRICT ANTI-HALLUCINATION RULE: Do NOT invent stricter rejection rules than the specification and existing codebase contracts allow. Only output \`VERDICT: DEFECT_FOUND\` if you can cite the violated specification rule or broken legacy contract AND trace a concrete input line-by-line.\n` +
 		`End with EITHER:\n\`VERDICT: VERIFIED\`\nOR:\n\`VERDICT: DEFECT_FOUND\`\n\`NEGATIVE_WITNESS: <concrete negative/conflict/legacy input -> actual code output/error vs required output/error + file:line>\``;
 
 	const buildArbitratorUser = (branch1Text: string, branch2Text: string): string =>
-		`${sharedArtifactPrefix}` +
+		`${sharedArtifactPrefix}${candBlock}` +
 		`=== PARALLEL AUDITOR FINDINGS ===\n` +
 		`Branch 1 (completeness-verifier) Output:\n${branch1Text}\n\n` +
 		`Branch 2 (negative-path-breaker) Output:\n${branch2Text}\n\n` +
 		`=== YOUR AUDIT ROLE: IMPARTIAL SPECIFICATION & BACKWARD-COMPATIBILITY ARBITRATOR ===\n` +
 		`Adjudicate the findings above strictly against the Problem / Specification and Actual Workspace Source Files:\n` +
 		`1. REJECT false alarms & P2P regression traps: if the current code already handles the claimed input properly, OR if an auditor invented an extra requirement/rejection not supported by the specification, OR if tightening validation as suggested would break pre-existing legacy callers/default behavior when new options/syntax are not used, output \`ARBITRATOR_DECISION: FALSE_ALARM_IGNORE\`.\n` +
-		`2. CONFIRM genuine bugs/omissions/regressions: if ANY claimed positive, negative-path, override/collision precedence, opt-out flag, infinite-loop, or broken legacy backward-compatibility flaw is genuinely reproducible against the actual code, output:\n` +
+		`2. CONFIRM genuine bugs/omissions/regressions: if ANY claimed missing specification clause, untouched parallel/twin codepath (sync/async, router/schema forwarder, sibling dialect/serializer), negative-path/precedence flaw, infinite-loop, or broken pass-to-pass \`HEAD\` compatibility (including weakened pre-existing \`HEAD\` test assertions) is genuinely reproducible against the actual code, output:\n` +
 		`\`ARBITRATOR_DECISION: CONFIRMED_DEFECT\`\n` +
-		`\`REQUIRED_CORRECTION: <exact minimal fix preserving all existing pass-to-pass legacy behavior>\`\n` +
+		`\`REQUIRED_CORRECTION: <exact minimal fix across all required files preserving 100% pass-to-pass HEAD compatibility>\`\n` +
 		`\`NEGATIVE_PROBE_CASE: <concrete failing input and expected outcome/exception to verify with verify_probe>\``;
 
 	return {
@@ -843,6 +1317,8 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	const config: BoostRuntimeConfig = {
 		enabled: process.env.QWEN_BOOST_DISABLE !== "1",
 		tokenGuard: true,
+		tempGuard: process.env.QWEN_BOOST_NO_TEMP_GUARD !== "1",
+		codingTemperature: resolveDefaultCodingTemperature(),
 		verifyGuard: process.env.QWEN_BOOST_NO_VERIFY_GUARD !== "1",
 		bashGuard: process.env.QWEN_BOOST_NO_BASH_GUARD !== "1",
 		forceAllModels: process.env.QWEN_BOOST_FORCE === "1",
@@ -857,10 +1333,15 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		activeUserPrompt: "",
 		repoTestRunSeen: false,
 		repoTestsPassedSinceLastEdit: true,
+		broadRepoTestsPassedSinceLastEdit: true,
 		postAdversarialEditPendingRetest: false,
 		tsTypecheckPending: false,
 		readOutlineHintsShown: 0,
 		codeSliceUsed: false,
+		editCountsByFile: new Map<string, number>(),
+		editsSinceLastAudit: 0,
+		thrashWarningCount: 0,
+		warnedMutatedTestFiles: new Set<string>(),
 	};
 
 	pi.registerFlag("no-qwen-boost", {
@@ -875,41 +1356,24 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	};
 
 	// -------------------------------------------------------------------------
-	// 1. Reasoning Output-Budget Starvation Guard (100% prompt-cache safe)
+	// 1. Reasoning Output-Budget & Coding Temperature Guard (100% cache-safe)
 	// -------------------------------------------------------------------------
 	pi.on("before_provider_request", (event, ctx) => {
-		if (!isBoostEnabled() || !config.tokenGuard) return undefined;
+		if (!isBoostEnabled() || (!config.tokenGuard && !config.tempGuard)) return undefined;
 		if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) {
 			return undefined;
 		}
-		if (!shouldApplyTokenGuard(ctx.model, config.forceAllModels)) {
-			return undefined;
-		}
-
-		const payload = event.payload as Record<string, unknown>;
-		const targetMin = computeTargetMaxTokens(ctx.model, ctx.thinkingLevel, payload.reasoning_effort);
-		let mutated = false;
-		const next: Record<string, unknown> = { ...payload };
-
-		if (typeof next.max_tokens === "number" && next.max_tokens < targetMin) {
-			next.max_tokens = targetMin;
-			mutated = true;
-		}
-		if (typeof next.max_completion_tokens === "number" && next.max_completion_tokens < targetMin) {
-			next.max_completion_tokens = targetMin;
-			mutated = true;
-		}
-
-		if (
-			ctx.thinkingLevel === "xhigh" &&
-			next.reasoning_effort === "high" &&
-			(ctx.model?.provider === "basalt" || process.env.QWEN_BOOST_XHIGH === "1")
-		) {
-			next.reasoning_effort = "xhigh";
-			mutated = true;
-		}
-
-		return mutated ? next : undefined;
+		return applyProviderRequestGuards(
+			event.payload as Record<string, unknown>,
+			ctx.model,
+			ctx.thinkingLevel,
+			{
+				tokenGuard: config.tokenGuard,
+				tempGuard: config.tempGuard,
+				codingTemperature: config.codingTemperature,
+				forceAllModels: config.forceAllModels,
+			},
+		);
 	});
 
 	// -------------------------------------------------------------------------
@@ -950,10 +1414,15 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		runState.settleGuardCount = 0;
 		runState.repoTestRunSeen = workspaceHasTestSuite(ctx.cwd);
 		runState.repoTestsPassedSinceLastEdit = true;
+		runState.broadRepoTestsPassedSinceLastEdit = true;
 		runState.postAdversarialEditPendingRetest = false;
 		runState.tsTypecheckPending = false;
 		runState.readOutlineHintsShown = 0;
 		runState.codeSliceUsed = false;
+		runState.editCountsByFile.clear();
+		runState.editsSinceLastAudit = 0;
+		runState.thrashWarningCount = 0;
+		runState.warnedMutatedTestFiles.clear();
 	});
 
 	pi.on("tool_result", (event, ctx) => {
@@ -1024,17 +1493,58 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		if (!event.isError && (event.toolName === "edit" || event.toolName === "write")) {
 			const rawPath = typeof event.input?.path === "string" ? event.input.path.trim() : "";
 			if (rawPath && !DOC_ONLY_FILE_RE.test(rawPath) && !LOCK_OR_GENERATED_FILE_RE.test(rawPath)) {
+				const normRel = path.relative(ctx.cwd, path.resolve(ctx.cwd, rawPath)) || rawPath;
 				runState.dirtyCodeFiles.add(rawPath);
 				runState.verifiedSinceLastEdit = false;
-				if (!TEST_FILE_PATH_RE.test(rawPath)) {
+
+				const fileEditCount = (runState.editCountsByFile.get(normRel) ?? 0) + 1;
+				runState.editCountsByFile.set(normRel, fileEditCount);
+				runState.editsSinceLastAudit += 1;
+
+				const notices: string[] = [];
+
+				if (!TEST_FILE_PATH_RE.test(normRel)) {
 					if (runState.repoTestRunSeen) {
 						runState.repoTestsPassedSinceLastEdit = false;
+						runState.broadRepoTestsPassedSinceLastEdit = false;
 					}
 					if (runState.adversarialCheckCount >= 1 && runState.repoTestRunSeen) {
 						runState.postAdversarialEditPendingRetest = true;
 					}
-					if (/\.(?:ts|tsx|mts|cts)$/i.test(rawPath) && fs.existsSync(path.join(ctx.cwd, "tsconfig.json"))) {
+					if (/\.(?:ts|tsx|mts|cts)$/i.test(normRel) && fs.existsSync(path.join(ctx.cwd, "tsconfig.json"))) {
 						runState.tsTypecheckPending = true;
+					}
+				} else if (!runState.warnedMutatedTestFiles.has(normRel)) {
+					const mutated = inspectModifiedHeadTests(ctx.cwd).find((m) => m.relPath === normRel);
+					if (mutated) {
+						runState.warnedMutatedTestFiles.add(normRel);
+						const sample = mutated.removedLines[0]?.slice(0, 120) ?? "";
+						notices.push(
+							`[Pre-Existing Test Modification Warning] Your edit modified or removed existing lines in tracked HEAD test file \`${normRel}\`${sample ? ` (e.g. \`${sample}\`)` : ""}. ` +
+								`External CI and regression suites evaluate against pristine \`HEAD\` tests: NEVER weaken or rewrite existing \`HEAD\` test assertions to accommodate a breaking signature/return/message change unless the user specification explicitly requires changing that existing behavior.`,
+						);
+					}
+				}
+
+				const thrashMsg = evaluateEditThrash(
+					normRel,
+					fileEditCount,
+					runState.editsSinceLastAudit,
+					runState.thrashWarningCount,
+				);
+				if (thrashMsg) {
+					runState.thrashWarningCount += 1;
+					notices.push(thrashMsg);
+				}
+
+				if (notices.length > 0) {
+					const firstText = event.content?.find((b) => b.type === "text");
+					if (firstText && firstText.type === "text") {
+						return {
+							content: event.content.map((blk) =>
+								blk === firstText ? { ...blk, text: `${blk.text}\n\n${notices.join("\n\n")}` } : blk,
+							),
+						};
 					}
 				}
 			}
@@ -1061,6 +1571,8 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			const details = event.details as { mode?: string } | undefined;
 			if (details?.mode === "code_review" || runState.dirtyCodeFiles.size > 0) {
 				runState.adversarialCheckCount += 1;
+				runState.editsSinceLastAudit = 0;
+				runState.editCountsByFile.clear();
 			}
 			return undefined;
 		}
@@ -1074,6 +1586,9 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				runState.repoTestRunSeen = true;
 				runState.repoTestsPassedSinceLastEdit = true;
 				runState.postAdversarialEditPendingRetest = false;
+				if (isBroadRepoTestCommand(cmd)) {
+					runState.broadRepoTestsPassedSinceLastEdit = true;
+				}
 			}
 			if (isTsTypecheckCommand(cmd)) {
 				runState.tsTypecheckPending = false;
@@ -1082,11 +1597,15 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		return undefined;
 	});
 
-	pi.on("agent_before_settle", (event) => {
+	pi.on("agent_before_settle", (event, ctx) => {
 		if (!isBoostEnabled() || !config.verifyGuard) return;
 		if (event.outcome !== "completed" || event.continue || !event.context.canContinue) return;
 
-		const gate = evaluateSettlementGate(runState);
+		const mutatedHeadTestFiles = inspectModifiedHeadTests(ctx.cwd).map((m) => m.relPath);
+		const gate = evaluateSettlementGate({
+			...runState,
+			mutatedHeadTestFiles,
+		});
 		if (!gate.shouldBlock) return;
 
 		runState.settleGuardCount += 1;
@@ -1251,9 +1770,11 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 							.split(/\r?\n/)
 							.filter((ln) => dirtyRelNames.some((rel) => rel && ln.includes(rel)));
 						if (matchingLines.length > 0) {
-							outputText +=
-								`\n\n[TypeScript Compile-Time Diagnostics in Modified Files] Runtime execution passed, but \`tsc --noEmit\` reported type errors in your modified TypeScript file(s):\n` +
-								matchingLines.slice(0, 15).join("\n");
+							const onlyUnusedLint = matchingLines.every((ln) => /\berror TS(?:6133|6192|6196)\b/.test(ln));
+							const diagHeader = onlyUnusedLint
+								? `[TypeScript Unused-Identifier Notice (TS6133/TS6196)] Runtime execution passed; remove unused local/import identifier(s) so strict \`noUnusedLocals\`/\`noUnusedParameters\` checks pass:`
+								: `[TypeScript Compile-Time Diagnostics in Modified Files] Runtime execution passed, but \`tsc --noEmit\` reported type errors in your modified TypeScript file(s):`;
+							outputText += `\n\n${diagHeader}\n${matchingLines.slice(0, 12).join("\n")}`;
 						} else {
 							// Errors are only in untouched pre-existing workspace files; don't block settlement on them
 							typecheckClean = true;
@@ -1539,11 +2060,13 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 
 	pi.registerCommand("qwen-boost", {
 		description:
-			"Inspect or toggle pi-qwen4-boost: /qwen-boost [status|on|off|guard-on|guard-off|bash-guard-on|bash-guard-off|force-on|force-off]",
+			"Inspect or toggle pi-qwen4-boost: /qwen-boost [status|on|off|temp-on|temp-off|guard-on|guard-off|bash-guard-on|bash-guard-off|force-on|force-off]",
 		handler: async (args, ctx) => {
 			const sub = args.trim().toLowerCase() || "status";
 			if (sub === "on") config.enabled = true;
 			else if (sub === "off") config.enabled = false;
+			else if (sub === "temp-on") config.tempGuard = true;
+			else if (sub === "temp-off") config.tempGuard = false;
 			else if (sub === "guard-on") config.verifyGuard = true;
 			else if (sub === "guard-off") config.verifyGuard = false;
 			else if (sub === "bash-guard-on") config.bashGuard = true;
@@ -1552,7 +2075,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			else if (sub === "force-off") config.forceAllModels = false;
 			else if (sub !== "status") {
 				ctx.ui.notify(
-					"Usage: /qwen-boost [status|on|off|guard-on|guard-off|bash-guard-on|bash-guard-off|force-on|force-off]",
+					"Usage: /qwen-boost [status|on|off|temp-on|temp-off|guard-on|guard-off|bash-guard-on|bash-guard-off|force-on|force-off]",
 					"warning",
 				);
 				return;
@@ -1562,8 +2085,10 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			const modelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "none";
 			const tokenGuardActive =
 				isBoostEnabled() && config.tokenGuard && shouldApplyTokenGuard(ctx.model, config.forceAllModels);
+			const tempGuardActive =
+				isBoostEnabled() && config.tempGuard && shouldApplyTokenGuard(ctx.model, config.forceAllModels);
 			ctx.ui.notify(
-				`pi-qwen4-boost: enabled=${isBoostEnabled()}, tokenGuard=${tokenGuardActive}, verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
+				`pi-qwen4-boost: enabled=${isBoostEnabled()}, tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${config.codingTemperature}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
 				"info",
 			);
 		},

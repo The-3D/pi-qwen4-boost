@@ -794,9 +794,9 @@ def write_deepswe_markdown(
     p2p_pct = (100.0 * tot_p2p_p / tot_p2p_t) if tot_p2p_t else 0.0
 
     if harness == "pi-boost":
-        harness_tag = "`pi-qwen4-boost (v0.5)`"
-        harness_desc = "`@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v0.5.0"
-        notes_desc = f"TS loader/typecheck + bash/Jest guard + 2-tier P2P gate + KV-aligned multi-file audit ({f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
+        harness_tag = "`pi-qwen4-boost (v0.6)`"
+        harness_desc = "`@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v0.6.0"
+        notes_desc = f"Strict-TS probe isolation + temp=0.6 guard + HEAD test/broad-suite P2P guard + cross-repo touchpoints ({f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
     elif harness == "qwen-code":
         harness_tag = "`Qwen Code (v1.0.0-preview.2)`"
         harness_desc = "`@qwen-code/qwen-code` (`qwen` CLI v1.0.0-preview.2, `--reasoning-effort high`, `--max-output-tokens 32768`)"
@@ -820,10 +820,12 @@ def write_deepswe_markdown(
         "|---|---:|---|",
         "| Qwen4-35B-A3B-MXFP8 + Stock `pi` (no boost) | 41.7% (5/12) | Stock `pi` baseline (85.9% F2P, 1 broken P2P test) |",
         "| Qwen4-35B-A3B-NVFP4 + `pi-qwen4-boost (v0.2)` | 50.0% (6/12) | Prior v0.2 run (260-line snapshot cap + 600s timeout; 96.8% F2P) |",
+        "| Qwen4-35B-A3B-MXFP8 + `Qwen Code (v1.0.0-preview.2)` | 50.0% (6/12) | Official Qwen Code CLI harness (98.4% F2P, 1 broken P2P, 2 timeouts @ 1800s) |",
         "| Claude Opus 4.7 (Max Effort, `mini-swe-agent`) | 54.0% | Official DeepSWE leaderboard reference (10,800s timeout) |",
         "| GPT-5.4 (XHigh Effort, `mini-swe-agent`) | 56.0% | Official DeepSWE leaderboard reference (10,800s timeout) |",
         "| Qwen4-35B-A3B-MXFP8 + `pi-qwen4-boost (v0.3)` | 58.3% (7/12) | `pi-qwen4-boost` v0.3.0 (95.2% F2P, 100.00% P2P) |",
         "| Qwen4-35B-A3B-MXFP8 + `pi-qwen4-boost (v0.4)` | 58.3% (7/12) | `pi-qwen4-boost` v0.4.0 (97.7% F2P, 99.99% P2P) |",
+        "| Qwen4-35B-A3B-MXFP8 + `pi-qwen4-boost (v0.5)` | 58.3% (7/12) | `pi-qwen4-boost` v0.5.0 (96.0% F2P, 100.00% P2P, 0 timeouts) |",
         "| Qwen3.8-Flash-Next (Official Reference) | 58.7% | Published open-weights reference (10,800s timeout) |",
         "| Claude Opus 4.8 (`mini-swe-agent`) | 59.0% | Published DeepSWE v1.1 reference (10,800s timeout) |",
         "| Qwen4-35B-A3B (Official Model Card Reference) | 61.8% | Official Qwen4-35B-A3B BF16 DeepSWE v1.1 baseline |",

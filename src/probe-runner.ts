@@ -311,14 +311,44 @@ export async function runProbeTypecheck(
 					const parsed = JSON.parse(stripJsonComments(fs.readFileSync(tsconfigPath, "utf8")));
 					if (Array.isArray(parsed?.include)) baseInclude = parsed.include.map(String);
 					if (Array.isArray(parsed?.files)) baseFiles = parsed.files.map(String);
+					if (
+						!baseInclude &&
+						!baseFiles &&
+						typeof parsed?.extends === "string" &&
+						parsed.extends.startsWith(".")
+					) {
+						const extPath = path.resolve(
+							cwd,
+							parsed.extends.endsWith(".json") ? parsed.extends : `${parsed.extends}.json`,
+						);
+						if (fs.existsSync(extPath)) {
+							const extParsed = JSON.parse(stripJsonComments(fs.readFileSync(extPath, "utf8")));
+							if (Array.isArray(extParsed?.include)) baseInclude = extParsed.include.map(String);
+							if (Array.isArray(extParsed?.files)) baseFiles = extParsed.files.map(String);
+						}
+					}
 				} catch {
 					// fall back to default include
 				}
+				// Override strict layout/lint/emit flags that otherwise reject root-level ephemeral
+				// `.pi_verify_probe_*.mts` scripts on repos with `rootDir: "./src"`, `moduleResolution: "node16"`,
+				// `composite: true`, `verbatimModuleSyntax: true`, or `noUnusedLocals: true` (TS6059/TS2835/TS6133).
 				const derivedCfg: Record<string, unknown> = {
 					extends: "./tsconfig.json",
 					compilerOptions: {
 						noEmit: true,
+						declaration: false,
+						declarationMap: false,
+						emitDeclarationOnly: false,
+						composite: false,
+						incremental: false,
 						allowImportingTsExtensions: true,
+						rootDir: ".",
+						module: "ESNext",
+						moduleResolution: "bundler",
+						verbatimModuleSyntax: false,
+						noUnusedLocals: false,
+						noUnusedParameters: false,
 					},
 				};
 				const relProbe = path.basename(probeScriptPath);
@@ -326,6 +356,9 @@ export async function runProbeTypecheck(
 					derivedCfg.include = [...baseInclude, relProbe];
 				} else if (baseFiles) {
 					derivedCfg.files = [...baseFiles, relProbe];
+				} else {
+					// Default tsc `**/*` skips hidden dotfiles, so always list relProbe explicitly
+					derivedCfg.include = ["**/*", relProbe];
 				}
 				fs.writeFileSync(ephemeralTsconfig, JSON.stringify(derivedCfg, null, 2), "utf8");
 				tscArgs = ["--noEmit", "--pretty", "false", "-p", ephemeralTsconfig];

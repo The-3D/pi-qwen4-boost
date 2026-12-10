@@ -190,16 +190,24 @@ function getTypeScriptCompiler() {
 	return null;
 }
 
-function needsFullTsTranspile(source, filePath) {
-	if (filePath.endsWith(".tsx")) return true;
-	// Non-erasable TypeScript constructs that Node's strip-only parser rejects
-	return (
-		/\b(?:const\s+)?enum\s+[A-Za-z_$][\w$]*/.test(source) ||
-		/\bnamespace\s+[A-Za-z_$][\w$]*/.test(source) ||
-		/\bconstructor\s*\([^)]*\b(?:public|private|protected|readonly)\s+[A-Za-z_$]/.test(source) ||
-		/^\s*export\s*=/m.test(source) ||
-		/\bimport\s+[A-Za-z_$][\w$]*\s*=\s*require\s*\(/.test(source)
-	);
+function transpileWithTypeScript(ts, raw, filePath) {
+	const out = ts.transpileModule(raw, {
+		fileName: filePath,
+		compilerOptions: {
+			module: ts.ModuleKind.ESNext,
+			target: ts.ScriptTarget.ES2022,
+			jsx: ts.JsxEmit.ReactJSX,
+			esModuleInterop: true,
+			allowSyntheticDefaultImports: true,
+			experimentalDecorators: true,
+			verbatimModuleSyntax: false,
+		},
+	});
+	return {
+		format: "module",
+		source: out.outputText,
+		shortCircuit: true,
+	};
 }
 
 if (typeof moduleApi.registerHooks === "function") {
@@ -264,30 +272,13 @@ if (typeof moduleApi.registerHooks === "function") {
 					!filePath.includes(`${path.sep}node_modules${path.sep}`)
 				) {
 					try {
-						const raw = fs.readFileSync(filePath, "utf8");
-						if (needsFullTsTranspile(raw, filePath)) {
-							const ts = getTypeScriptCompiler();
-							if (ts) {
-								const out = ts.transpileModule(raw, {
-									fileName: filePath,
-									compilerOptions: {
-										module: ts.ModuleKind.ESNext,
-										target: ts.ScriptTarget.ES2022,
-										jsx: ts.JsxEmit.ReactJSX,
-										esModuleInterop: true,
-										allowSyntheticDefaultImports: true,
-										experimentalDecorators: true,
-									},
-								});
-								return {
-									format: "module",
-									source: out.outputText,
-									shortCircuit: true,
-								};
-							}
+						const ts = getTypeScriptCompiler();
+						if (ts) {
+							const tsRaw = fs.readFileSync(filePath, "utf8");
+							return transpileWithTypeScript(ts, tsRaw, filePath);
 						}
 					} catch {
-						// Fall through to default loader
+						// Fall through to Node's native strip-only loader if TypeScript is unavailable
 					}
 				}
 			}

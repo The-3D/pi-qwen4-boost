@@ -6,11 +6,15 @@ import * as path from "node:path";
 import { describe, it } from "node:test";
 import {
 	analyzeProbeNegativeCoverage,
+	applyProviderRequestGuards,
 	buildAuthoritativeSpecification,
 	buildCodeReviewPrompts,
 	collectWorkspaceCodeSnapshot,
 	computeTargetMaxTokens,
+	evaluateEditThrash,
 	evaluateSettlementGate,
+	inspectModifiedHeadTests,
+	isBroadRepoTestCommand,
 	isRepoTestSuiteCommand,
 	isTsTypecheckCommand,
 	isVerificationBashCommand,
@@ -641,5 +645,290 @@ describe("v0.5 probe-runner TypeScript/Python & slice-engine batch/outline upgra
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("v0.6 strict-tsconfig probe isolation, temperature guard, HEAD test-tampering guard & cross-repo touchpoints", () => {
+	it("avoids TS6059/TS2835/TS6133/TS1484 probe false alarms on strict rootDir+node16+noUnusedLocals repos while catching real type errors", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-probe-strict-v06-"));
+		try {
+			fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
+			fs.writeFileSync(
+				path.join(tmpDir, "tsconfig.json"),
+				JSON.stringify(
+					{
+						compilerOptions: {
+							target: "ES2022",
+							module: "node16",
+							moduleResolution: "node16",
+							rootDir: "./src",
+							outDir: "./dist",
+							declaration: true,
+							strict: true,
+							noUnusedLocals: true,
+							noUnusedParameters: true,
+							verbatimModuleSyntax: true,
+						},
+						include: ["src"],
+					},
+					null,
+					2,
+				),
+				"utf8",
+			);
+			fs.writeFileSync(
+				path.join(tmpDir, "src", "types.ts"),
+				"export interface Payload<T> { readonly data: T; readonly version: number; }\n",
+				"utf8",
+			);
+			fs.writeFileSync(
+				path.join(tmpDir, "src", "codec.ts"),
+				[
+					"import type { Payload } from './types.js';",
+					"export function encodePayload<T>(data: T): Payload<T> {",
+					"  return { data, version: 1 };",
+					"}",
+				].join("\n"),
+				"utf8",
+			);
+
+			const beforeFiles = fs.readdirSync(tmpDir).sort();
+
+			// Ephemeral probe at workspace root uses extensionless import, mixed type/value import, and unused local
+			const cleanProbe = await runEphemeralProbe({
+				runtime: "node",
+				cwd: tmpDir,
+				checkTypes: true,
+				code: [
+					"import { encodePayload } from './src/codec';",
+					"import { Payload } from './src/types';",
+					"const unusedScratch = 42;",
+					"const p: Payload<string> = encodePayload('hello');",
+					"// @ts-expect-error number not assignable to Payload<string>",
+					"const badP: Payload<string> = encodePayload(123);",
+					"console.log('STRICT_OK=' + p.data + ':' + p.version);",
+				].join("\n"),
+			});
+			assert.equal(cleanProbe.exitCode, 0, cleanProbe.formatted);
+			assert.equal(cleanProbe.typecheck?.passed, true, cleanProbe.typecheck?.output);
+			assert.match(cleanProbe.stdout, /STRICT_OK=hello:1/);
+
+			// Real generic type mismatch MUST still fail checkTypes!
+			const brokenProbe = await runEphemeralProbe({
+				runtime: "node",
+				cwd: tmpDir,
+				checkTypes: true,
+				code: [
+					"import { encodePayload } from './src/codec';",
+					"const wrong: number = encodePayload('oops').data;",
+					"console.log(wrong);",
+				].join("\n"),
+			});
+			assert.equal(brokenProbe.exitCode, 1);
+			assert.equal(brokenProbe.typecheck?.passed, false);
+			assert.match(brokenProbe.formatted, /TS2322/);
+
+			assert.deepEqual(fs.readdirSync(tmpDir).sort(), beforeFiles);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("injects coding temperature 0.6 when unset while preserving explicit adversarial/user temperatures", () => {
+		const basaltModel = {
+			id: "qwen4-35b",
+			name: "Qwen4-35B-A3B",
+			api: "openai-completions",
+			provider: "basalt",
+			baseUrl: "http://127.0.0.1:18125/v1",
+			reasoning: true,
+			contextWindow: 196608,
+			maxTokens: 16384,
+		} as any;
+
+		// Unset temperature on main agent turn -> sets temperature: 0.6 and raises max_tokens: 32768
+		const guardedMain = applyProviderRequestGuards(
+			{ max_tokens: 16384, reasoning_effort: "high" },
+			basaltModel,
+			"high",
+		);
+		assert.ok(guardedMain);
+		assert.equal(guardedMain.temperature, 0.6);
+		assert.equal(guardedMain.max_tokens, 32768);
+
+		// Explicit temperature (e.g. 0.0 or 0.15 from adversarial_check) -> NEVER overwritten
+		const guardedExplicit = applyProviderRequestGuards(
+			{ max_tokens: 32768, temperature: 0.15, reasoning_effort: "high" },
+			basaltModel,
+			"high",
+		);
+		assert.equal(guardedExplicit, undefined);
+
+		const guardedZero = applyProviderRequestGuards(
+			{ max_tokens: 16384, temperature: 0.0, reasoning_effort: "high" },
+			basaltModel,
+			"high",
+		);
+		assert.ok(guardedZero);
+		assert.equal(guardedZero.temperature, 0.0);
+		assert.equal(guardedZero.max_tokens, 32768);
+	});
+
+	it("detects mutated pre-existing HEAD test assertions without false positives on appended or new tests", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-head-tests-v06-"));
+		try {
+			execFileSync("git", ["init", "-q"], { cwd: tmpDir });
+			execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tmpDir });
+			execFileSync("git", ["config", "user.name", "Tester"], { cwd: tmpDir });
+
+			fs.mkdirSync(path.join(tmpDir, "tests"), { recursive: true });
+			const testPath = path.join(tmpDir, "tests", "test_core.py");
+			fs.writeFileSync(
+				testPath,
+				[
+					"from pkg import evaluate",
+					"",
+					"def test_legacy_tuple():",
+					"    assert evaluate('x') == ('LOW', 'HIGH')",
+				].join("\n") + "\n",
+				"utf8",
+			);
+			execFileSync("git", ["add", "."], { cwd: tmpDir });
+			execFileSync("git", ["commit", "-q", "-m", "head"], { cwd: tmpDir });
+
+			// 1. Appending a new test + updating import + adding a new untracked test file -> 0 mutations!
+			fs.writeFileSync(
+				testPath,
+				[
+					"from pkg import evaluate, EvalError",
+					"",
+					"def test_legacy_tuple():",
+					"    assert evaluate('x') == ('LOW', 'HIGH')",
+					"",
+					"def test_new_directive():",
+					"    assert evaluate('x -- ok') == ('LOW', 'HIGH')",
+				].join("\n") + "\n",
+				"utf8",
+			);
+			fs.writeFileSync(path.join(tmpDir, "tests", "test_extra.py"), "def test_extra(): assert True\n", "utf8");
+			assert.deepEqual(inspectModifiedHeadTests(tmpDir), []);
+
+			// 2. Rewriting the existing HEAD assertion -> flagged immediately!
+			fs.writeFileSync(
+				testPath,
+				[
+					"from pkg import evaluate",
+					"",
+					"def test_legacy_tuple():",
+					"    assert evaluate('x') == ('LOW', 'HIGH', None)",
+				].join("\n") + "\n",
+				"utf8",
+			);
+			const mutated = inspectModifiedHeadTests(tmpDir);
+			assert.equal(mutated.length, 1);
+			assert.equal(mutated[0]?.relPath, "tests/test_core.py");
+			assert.match(mutated[0]?.removedLines[0] ?? "", /assert evaluate\('x'\) == \('LOW', 'HIGH'\)/);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("distinguishes broad full-suite test runs from narrow file/subdir/filter test runs and gates accordingly", () => {
+		// Broad test commands
+		assert.equal(isBroadRepoTestCommand("pytest -q"), true);
+		assert.equal(isBroadRepoTestCommand("python3 -m pytest tests/"), true);
+		assert.equal(isBroadRepoTestCommand("stestr run"), true);
+		assert.equal(isBroadRepoTestCommand("cd /tmp/app && npx jest --maxWorkers=2 2>&1 | tail -25"), true);
+		assert.equal(isBroadRepoTestCommand("npm test"), true);
+		assert.equal(isBroadRepoTestCommand("npx vitest run"), true);
+		assert.equal(isBroadRepoTestCommand("go test ./..."), true);
+
+		// Narrow single-file, subdir, or name-filtered test commands
+		assert.equal(isBroadRepoTestCommand("pytest tests/unit/core/test_meta_ast.py"), false);
+		assert.equal(isBroadRepoTestCommand("pytest tests/unit"), false);
+		assert.equal(isBroadRepoTestCommand("pytest -k test_custom_directive"), false);
+		assert.equal(isBroadRepoTestCommand("npx vitest run src/entity.unit.test.ts"), false);
+		assert.equal(isBroadRepoTestCommand("npm test -- tests/match.test.ts"), false);
+
+		// Settlement gate requires broad test run once in Tier 1 when only narrow tests were executed
+		const narrowOnlyGate = evaluateSettlementGate({
+			dirtyCodeFiles: new Set(["bandit/core/node_visitor.py"]),
+			verifiedSinceLastEdit: true,
+			negativeProbeVerified: true,
+			adversarialCheckCount: 1,
+			settleGuardCount: 0,
+			repoTestRunSeen: true,
+			repoTestsPassedSinceLastEdit: true,
+			broadRepoTestsPassedSinceLastEdit: false,
+			mutatedHeadTestFiles: ["tests/unit/core/test_node_visitor.py"],
+		});
+		assert.equal(narrowOnlyGate.shouldBlock, true);
+		assert.deepEqual(narrowOnlyGate.missingReasons, ["missing_broad_repo_test"]);
+		assert.match(narrowOnlyGate.promptMessage, /FULL existing test suite/);
+		assert.match(narrowOnlyGate.promptMessage, /WARNING: Pre-existing tracked HEAD test file/);
+	});
+
+	it("discovers cross-repo async/parallel touchpoints and keeps Branch 1 unanchored while sharing 96% KV prefix", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-touchpoints-v06-"));
+		try {
+			execFileSync("git", ["init", "-q"], { cwd: tmpDir });
+			execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tmpDir });
+			execFileSync("git", ["config", "user.name", "Tester"], { cwd: tmpDir });
+
+			fs.mkdirSync(path.join(tmpDir, "pkg", "sync_io"), { recursive: true });
+			fs.mkdirSync(path.join(tmpDir, "pkg", "async_io"), { recursive: true });
+
+			const syncFile = path.join(tmpDir, "pkg", "sync_io", "reader.py");
+			const asyncFile = path.join(tmpDir, "pkg", "async_io", "async_reader.py");
+			fs.writeFileSync(
+				syncFile,
+				"class StreamReader:\n    def iter_lines(self, chunk_size: int = 64):\n        return []\n",
+				"utf8",
+			);
+			fs.writeFileSync(
+				asyncFile,
+				"class AsyncStreamReader:\n    async def aiter_lines(self, chunk_size: int = 64):\n        return []\n",
+				"utf8",
+			);
+			execFileSync("git", ["add", "."], { cwd: tmpDir });
+			execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: tmpDir });
+
+			// Agent modifies ONLY sync iter_lines in pkg/sync_io/reader.py
+			fs.writeFileSync(
+				syncFile,
+				"class StreamReader:\n    def iter_lines(self, chunk_size: int = 64, max_line_bytes: int | None = None):\n        return []\n",
+				"utf8",
+			);
+
+			const snap = collectWorkspaceCodeSnapshot(tmpDir, new Set([syncFile]));
+			assert.match(snap, /Cross-Repo Parallel Touchpoints/);
+			assert.match(snap, /pkg\/async_io\/async_reader\.py/);
+			assert.match(snap, /aiter_lines/);
+			// Top touchpoint in different directory is promoted into attached sibling file bodies!
+			assert.match(snap, /=== File: pkg\/async_io\/async_reader\.py \(sibling,/);
+
+			// Unanchored Branch 1 + 100% shared KV prefix across all 3 branches
+			const prompts = buildCodeReviewPrompts("Support max_line_bytes on sync and async readers.", `\n\n${snap}`, "SECRET_SELF_REPORT_TEXT");
+			assert.ok(prompts.branch1User.startsWith(prompts.sharedArtifactPrefix));
+			assert.ok(prompts.branch2User.startsWith(prompts.sharedArtifactPrefix));
+			const arb = prompts.buildArbitratorUser("B1", "B2");
+			assert.ok(arb.startsWith(prompts.sharedArtifactPrefix));
+			assert.equal(prompts.branch1User.includes("SECRET_SELF_REPORT_TEXT"), false);
+			assert.equal(prompts.branch2User.includes("SECRET_SELF_REPORT_TEXT"), true);
+			assert.equal(arb.includes("SECRET_SELF_REPORT_TEXT"), true);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("fires anti-thrash circuit breaker checkpoints at single-file and total-edit thresholds", () => {
+		assert.equal(evaluateEditThrash("src/index.ts", 8, 12, 0), null);
+		const msg1 = evaluateEditThrash("src/index.ts", 9, 9, 0);
+		assert.ok(msg1);
+		assert.match(msg1, /\[Anti-Thrash Checkpoint\]/);
+		assert.equal(evaluateEditThrash("src/index.ts", 10, 10, 1), null);
+		const msg2 = evaluateEditThrash("src/index.ts", 18, 20, 1);
+		assert.ok(msg2);
+		assert.equal(evaluateEditThrash("src/index.ts", 30, 50, 2), null);
 	});
 });
