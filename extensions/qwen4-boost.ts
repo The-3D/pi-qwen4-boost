@@ -99,7 +99,7 @@ const DEFAULT_CODING_TEMPERATURE = 0.6;
 
 const CORE_REASONING_GUIDELINES = [
 	"Before committing to a formula, deduction, or patch, pin exact input domains, ordering/tie-break rules, type/sign/rounding semantics, deep-vs-shallow mutation isolation, and degenerate boundary cases (0, 1, -1, empty, duplicates, extremes); never assume 1/2 symmetry without verifying an explicit constraint-preserving bijection.",
-	"Before your first `edit` on a repository task, decompose every specification clause and locate ALL parallel touchpoints across the codebase (sync + async twins, sub-router/composition/schema forwarders, sibling backends/dialects/serializers, and public type exports) so no parallel codepath is left half-updated; NEVER weaken or rewrite pre-existing `HEAD` test assertions to mask a breaking change.",
+	"Before your first `edit` on a repository task, decompose every specification clause and locate ALL parallel touchpoints across the codebase (synchronous + asynchronous counterparts, delegating/composition wrappers, metadata/type projections, sibling backends/adapters, and public exports) so no parallel codepath is left half-updated; NEVER weaken or rewrite pre-existing `HEAD` test assertions to mask a breaking change.",
 	"Never verify only happy paths, and never break legacy callers: probe negative/rejection paths (invalid/malformed inputs and exact exception/error/status types), explicit-vs-implicit override/collision precedence, opt-out/disabled flags (`false`/`None`), boundary/chunk-split states, AND default/legacy backward-compatibility via `verify_probe` without leaving untracked scratch files, and run the full repository test suite (including functional/integration directories, not just a single test file).",
 ];
 
@@ -206,10 +206,17 @@ export function computeTargetMaxTokens(
 	thinkingLevel: string | undefined,
 	payloadEffort: unknown,
 ): number {
+	if (payloadEffort === "off" || (payloadEffort === undefined && thinkingLevel === "off")) {
+		return 16384;
+	}
+	const isXHigh =
+		payloadEffort === "xhigh" ||
+		payloadEffort === "max" ||
+		thinkingLevel === "xhigh" ||
+		thinkingLevel === "max";
 	const effort = typeof payloadEffort === "string" ? payloadEffort : thinkingLevel;
-	if (effort === "off") return 16384;
 	const desired =
-		effort === "xhigh" || effort === "max"
+		isXHigh
 			? 49152
 			: effort === "high" || effort === "medium" || model?.reasoning
 				? 32768
@@ -871,7 +878,7 @@ function discoverCrossRepoTouchpoints(
 		const methodLineRe =
 			/^[+-]\s*(?:async\s+|public\s+|private\s+|protected\s+|static\s+)+([A-Za-z_][A-Za-z0-9_]{2,})\s*[<(]/gm;
 		const attrLineRe =
-			/^\+.*?\b(?:self|this|meta|dialect|router|config|options|settings)\.([A-Za-z_][A-Za-z0-9_]{3,})\b/gm;
+			/^\+.*?\b(?:self|this|cls|config|options|settings|params|state|context)\.([A-Za-z_][A-Za-z0-9_]{3,})\b/gm;
 		const kwParamRe = /^\+\s*([a-z_][a-z0-9_]{4,})\s*(?::\s*[^=,\n]+)?\s*=/gm;
 
 		for (const re of [hunkHeaderRe, declLineRe, methodLineRe, attrLineRe, kwParamRe]) {
@@ -1263,7 +1270,7 @@ export function buildCodeReviewPrompts(
 		`=== YOUR AUDIT ROLE: UNANCHORED COMPLETENESS & PARALLEL-TOUCHPOINT VERIFIER ===\n` +
 		`Audit the actual workspace source files, unified diffs, and Cross-Repo Parallel Touchpoints clause-by-clause against the Problem / Specification (without relying on any self-report):\n` +
 		`1. Omitted specification clauses: verify every requirement, option/parameter combination, return field/type, formatting rule, and error contract in the specification against the actual code/diff.\n` +
-		`2. Missed parallel / twin codepaths: inspect the Cross-Repo Parallel Touchpoints and sibling files for any untouched twin implementation that also needs the fix — including sync vs async pairs (\`iter_*\`/\`aiter_*\`, \`Client\`/\`AsyncClient\`), sub-router/composition/schema forwarders (\`include_router\`, nested mounts, OpenAPI/schema builders), sibling serialization dialects/mixins/adapters, and public barrel/type exports.\n` +
+		`2. Missed parallel / twin codepaths: inspect the Cross-Repo Parallel Touchpoints and sibling files for any untouched twin implementation that also needs the fix — including synchronous vs asynchronous counterparts, delegating/composition wrappers, metadata/type projections, sibling backends/adapters/implementations, and public barrel/type exports.\n` +
 		`3. Shallow-vs-deep copy aliasing (\`dict(x)\` / \`{...x}\` / \`slice()\` leaving nested arrays/lists/dicts/Maps/Sets shared) and cross-file caller/callee or TypeScript generic signature mismatches.\n` +
 		`4. Pre-existing HEAD test integrity: if the manifest warns that pre-existing tracked \`HEAD\` test assertions were altered/removed, verify whether production code broke an existing contract that pristine \`HEAD\` tests expect.\n` +
 		`STRICT ANTI-HALLUCINATION RULE: Do NOT invent style nits or extra requirements not stated or implied by the specification and existing codebase contracts. Only output \`VERDICT: DEFECT_FOUND\` if you can cite an unimplemented specification clause, an untouched parallel codepath, or construct a concrete input + line-level failure trace.\n` +
@@ -1289,7 +1296,7 @@ export function buildCodeReviewPrompts(
 		`=== YOUR AUDIT ROLE: IMPARTIAL SPECIFICATION & BACKWARD-COMPATIBILITY ARBITRATOR ===\n` +
 		`Adjudicate the findings above strictly against the Problem / Specification and Actual Workspace Source Files:\n` +
 		`1. REJECT false alarms & P2P regression traps: if the current code already handles the claimed input properly, OR if an auditor invented an extra requirement/rejection not supported by the specification, OR if tightening validation as suggested would break pre-existing legacy callers/default behavior when new options/syntax are not used, output \`ARBITRATOR_DECISION: FALSE_ALARM_IGNORE\`.\n` +
-		`2. CONFIRM genuine bugs/omissions/regressions: if ANY claimed missing specification clause, untouched parallel/twin codepath (sync/async, router/schema forwarder, sibling dialect/serializer), negative-path/precedence flaw, infinite-loop, or broken pass-to-pass \`HEAD\` compatibility (including weakened pre-existing \`HEAD\` test assertions) is genuinely reproducible against the actual code, output:\n` +
+		`2. CONFIRM genuine bugs/omissions/regressions: if ANY claimed missing specification clause, untouched parallel/twin codepath (sync/async counterpart, delegating wrapper, sibling implementation), negative-path/precedence flaw, infinite-loop, or broken pass-to-pass \`HEAD\` compatibility (including weakened pre-existing \`HEAD\` test assertions) is genuinely reproducible against the actual code, output:\n` +
 		`\`ARBITRATOR_DECISION: CONFIRMED_DEFECT\`\n` +
 		`\`REQUIRED_CORRECTION: <exact minimal fix across all required files preserving 100% pass-to-pass HEAD compatibility>\`\n` +
 		`\`NEGATIVE_PROBE_CASE: <concrete failing input and expected outcome/exception to verify with verify_probe>\``;

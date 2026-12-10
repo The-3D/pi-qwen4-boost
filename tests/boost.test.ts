@@ -756,6 +756,17 @@ describe("v0.6 strict-tsconfig probe isolation, temperature guard, HEAD test-tam
 		assert.equal(guardedMain.temperature, 0.6);
 		assert.equal(guardedMain.max_tokens, 32768);
 
+		// xhigh thinkingLevel when pi-ai clamped payload.reasoning_effort to "high" -> upgrades BOTH to "xhigh" & 49152!
+		const guardedXHigh = applyProviderRequestGuards(
+			{ max_tokens: 16384, reasoning_effort: "high" },
+			basaltModel,
+			"xhigh",
+		);
+		assert.ok(guardedXHigh);
+		assert.equal(guardedXHigh.reasoning_effort, "xhigh");
+		assert.equal(guardedXHigh.max_tokens, 49152);
+		assert.equal(guardedXHigh.temperature, 0.6);
+
 		// Explicit temperature (e.g. 0.0 or 0.15 from adversarial_check) -> NEVER overwritten
 		const guardedExplicit = applyProviderRequestGuards(
 			{ max_tokens: 32768, temperature: 0.15, reasoning_effort: "high" },

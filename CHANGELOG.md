@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1
+
+- **Domain-Neutral Prompt Hygiene & `xhigh` Token-Budget Guard Fix (`extensions/qwen4-boost.ts`, `skills/qwen4-general/SKILL.md`)**:
+  - Replaced parenthetical framework/API example identifiers in parallel-touchpoint prompt guidelines with 100% abstract, domain-neutral phrasing (`synchronous vs asynchronous counterparts, delegating/composition wrappers, metadata/type projections, sibling backends/adapters`).
+  - Fixed `computeTargetMaxTokens` when `ctx.thinkingLevel === "xhigh"` and `pi-ai` clamped `payload.reasoning_effort` to `"high"`, ensuring `before_provider_request` raises `max_tokens` to `49152` alongside upgrading `reasoning_effort: "xhigh"`.
+
 ## 0.6.0
 
 - **Strict-Repo TypeScript Probe Isolation & Type-Only Import Elision (`src/probe-runner.ts`, `src/ts-probe-loader.mjs`)**:

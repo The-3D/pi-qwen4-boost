@@ -11,9 +11,9 @@ Follow this workflow whenever solving non-trivial mathematical/logical reasoning
 
 Before writing a formula or applying your first `edit`, enumerate:
 - **Clause-to-touchpoint checklist**: Break the prompt into discrete behavioral clauses and search for **all parallel codepaths** across the repository that implement or forward the same feature:
-  - Synchronous **and** asynchronous twins (`iter_*` / `aiter_*`, `read` / `aread`, `Client` / `AsyncClient`, sync/async decoders & streams).
-  - Entrypoint, composition & schema forwarders (e.g., sub-router mounting / `include_router`, nested decorators/wrappers, OpenAPI/JSON-Schema builders, and barrel/public type exports).
-  - Sibling serialization backends, dialects, mixins, or code-generation paths that share the same option or metadata hook.
+  - Synchronous **and** asynchronous counterparts (sync vs async methods, clients, streams, and context managers).
+  - Entrypoint, composition & projection wrappers (delegating wrappers, nested composition/mounting helpers, metadata/type/schema projections, and public barrel/type exports).
+  - Sibling backends, adapters, or code-generation paths that share the same option, hook, or base interface.
 - **Exact domain & boundary values**: `0`, `1`, `-1`, empty inputs, singletons, ties/duplicates, `<` vs `<=` half-open/closed boundaries, and guaranteed loop/buffer progress on partial or malformed stream chunks.
 - **Language type-system traps**:
   - Python: `isinstance(True, int)` is `True` (`True == 1`, `True > 0`, `1 in [True]` unless `bool` is explicitly separated from `int`/`float`), falsy `0`/`""`/`[]` vs `None`, mutable defaults.

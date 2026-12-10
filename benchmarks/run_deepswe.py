@@ -458,8 +458,9 @@ def select_and_validate_deepswe_sample(
     seed: int,
     cache_root: pathlib.Path,
     shared_tools: pathlib.Path,
+    manifest_suffix: str = "",
 ) -> List[Dict[str, Any]]:
-    manifest_path = cache_root / f"validated_manifest_n{target_n}_seed{seed}.json"
+    manifest_path = cache_root / f"validated_manifest_n{target_n}_seed{seed}{manifest_suffix}.json"
     by_id = {c["task_id"]: c for c in candidates}
     if manifest_path.exists():
         saved_ids = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -648,6 +649,14 @@ def run_single_deepswe_task(
                                 "input": ["text"],
                                 "contextWindow": 196608,
                                 "maxTokens": 16384,
+                                "thinkingLevelMap": {
+                                    "minimal": "low",
+                                    "low": "low",
+                                    "medium": "medium",
+                                    "high": "high",
+                                    "xhigh": "xhigh",
+                                    "max": "xhigh",
+                                },
                                 "compat": {
                                     "supportsDeveloperRole": False,
                                     "maxTokensField": "max_tokens",
@@ -782,6 +791,9 @@ def write_deepswe_markdown(
     out_md: pathlib.Path,
     model_label: str = "Qwen4-35B-A3B-MXFP8",
     harness: str = "pi-boost",
+    thinking: str = "high",
+    seed: int = 0,
+    disjoint: bool = False,
 ) -> None:
     n = len(records)
     resolved = sum(1 for r in records if r["resolved"])
@@ -794,23 +806,24 @@ def write_deepswe_markdown(
     p2p_pct = (100.0 * tot_p2p_p / tot_p2p_t) if tot_p2p_t else 0.0
 
     if harness == "pi-boost":
-        harness_tag = "`pi-qwen4-boost (v0.6)`"
-        harness_desc = "`@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v0.6.0"
-        notes_desc = f"Strict-TS probe isolation + temp=0.6 guard + HEAD test/broad-suite P2P guard + cross-repo touchpoints ({f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
+        harness_tag = "`pi-qwen4-boost (v0.6.1)`"
+        harness_desc = f"`@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v0.6.1 (`--thinking {thinking}`)"
+        notes_desc = f"Frozen domain-neutral v0.6.1 (`--thinking {thinking}`, {f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
     elif harness == "qwen-code":
         harness_tag = "`Qwen Code (v1.0.0-preview.2)`"
-        harness_desc = "`@qwen-code/qwen-code` (`qwen` CLI v1.0.0-preview.2, `--reasoning-effort high`, `--max-output-tokens 32768`)"
+        harness_desc = f"`@qwen-code/qwen-code` (`qwen` CLI v1.0.0-preview.2, `--reasoning-effort {thinking}`, `--max-output-tokens 32768`)"
         notes_desc = f"Official Qwen Code CLI harness ({f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
     else:
         harness_tag = "Stock `pi` (no boost)"
-        harness_desc = "`@earendil-works/pi-coding-agent` v1.8.0 (`--no-extensions --no-skills`)"
-        notes_desc = f"Stock `pi` baseline without `pi-qwen4-boost` ({f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
+        harness_desc = f"`@earendil-works/pi-coding-agent` v1.8.0 (`--no-extensions --no-skills --thinking {thinking}`)"
+        notes_desc = f"Stock `pi` baseline without `pi-qwen4-boost` (`--thinking {thinking}`, {f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
 
+    split_note = f"blind held-out `seed={seed}` (100% disjoint from `seed=0`)" if disjoint else f"stratified `seed={seed}`"
     lines = [
         f"# DeepSWE v1.1 Evaluation — `{model_label}` + {harness_tag} vs Official Leaderboard Reference Numbers",
         "",
-        f"- **Dataset:** Official `datacurve-ai/deep-swe` v1.1 (contamination-free benchmark; stratified `seed=0` dual-oracle-validated sample of `N={n}` across Python, TypeScript, and JavaScript)",
-        f"- **Model:** `{model_label}` (Basalt v0.7.2 `--gpu 0,1 --gpu-mode peer`, `--thinking high`)",
+        f"- **Dataset:** Official `datacurve-ai/deep-swe` v1.1 (contamination-free benchmark; {split_note} dual-oracle-validated sample of `N={n}` across Python, TypeScript, and JavaScript)",
+        f"- **Model:** `{model_label}` (Basalt v0.7.2 `--gpu 0,1 --gpu-mode peer`, `--thinking {thinking}`)",
         f"- **Harness:** {harness_desc}",
         f"- **Aggregate Sub-Test Pass Rate:** `{tot_f2p_p}/{tot_f2p_t}` (`{f2p_pct:.1f}%`) fail-to-pass behavioral assertions; `{tot_p2p_p}/{tot_p2p_t}` (`{p2p_pct:.2f}%`) pass-to-pass regression assertions",
         "",
@@ -864,6 +877,7 @@ def main() -> None:
     )
     ap.add_argument("--no-boost", action="store_true", help="Alias for --harness pi-stock")
     ap.add_argument("--cache-root", default=str(DEFAULT_CACHE_ROOT))
+    ap.add_argument("--exclude-manifest", default="", help="Optional manifest JSON of task_ids to exclude for strict disjoint held-out splits")
     ap.add_argument("--prepare-only", action="store_true")
     ap.add_argument("--only-tasks", default="", help="Optional comma-separated task_ids subset to run")
     ap.add_argument("--merge-existing", action="store_true", help="Merge updated task records into existing --out-json")
@@ -877,7 +891,15 @@ def main() -> None:
     shared_tools = ensure_shared_js_tools(cache_root)
 
     candidates = load_candidate_tasks()
-    print(f"[DeepSWE] Found {len(candidates)} user-space candidate tasks ({dict(Counter(x['language'] for x in candidates))})", flush=True)
+    excluded_ids = set()
+    if args.exclude_manifest:
+        excluded_ids = set(json.loads(pathlib.Path(args.exclude_manifest).read_text(encoding="utf-8")))
+        candidates = [c for c in candidates if c["task_id"] not in excluded_ids]
+        print(f"[DeepSWE] Excluded {len(excluded_ids)} dev-split tasks -> {len(candidates)} strictly disjoint held-out candidates ({dict(Counter(x['language'] for x in candidates))})", flush=True)
+    else:
+        print(f"[DeepSWE] Found {len(candidates)} user-space candidate tasks ({dict(Counter(x['language'] for x in candidates))})", flush=True)
+
+    manifest_suffix = "_disjoint" if excluded_ids else ""
 
     if args.prepare_only:
         selected = select_and_validate_deepswe_sample(
@@ -886,6 +908,7 @@ def main() -> None:
             seed=args.seed,
             cache_root=cache_root,
             shared_tools=shared_tools,
+            manifest_suffix=manifest_suffix,
         )
         print(
             f"[DeepSWE] Dual-Oracle Validated N={len(selected)} tasks | langs={dict(Counter(x['language'] for x in selected))}",
@@ -928,7 +951,15 @@ def main() -> None:
             records.extend(ordered)
             res_cnt = sum(1 for x in ordered if x["resolved"])
             out_json.write_text(json.dumps({"records": ordered}, indent=2), encoding="utf-8")
-            write_deepswe_markdown(ordered, out_md, model_label=args.model_label, harness=effective_harness)
+            write_deepswe_markdown(
+                ordered,
+                out_md,
+                model_label=args.model_label,
+                harness=effective_harness,
+                thinking=args.thinking,
+                seed=args.seed,
+                disjoint=bool(excluded_ids),
+            )
             st = "RESOLVED" if rec["resolved"] else f"UNRESOLVED ({rec['reason']})"
             print(
                 f"[DEEPSWE DONE {len(ordered)}/{args.sample_size}] {tid} -> {st} ({rec['elapsed_sec']}s, {rec['turns']} turns) | "
@@ -976,7 +1007,7 @@ def main() -> None:
     selected: List[Dict[str, Any]] = []
     selected_ids = set()
     futures = []
-    manifest_path = cache_root / f"validated_manifest_n{target_n}_seed{args.seed}.json"
+    manifest_path = cache_root / f"validated_manifest_n{target_n}_seed{args.seed}{manifest_suffix}.json"
     by_id = {c["task_id"]: c for c in candidates}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -1029,7 +1060,7 @@ def main() -> None:
                     selected_ids.add(task["task_id"])
                     futures.append(pool.submit(_run, (idx, task)))
 
-        manifest_path = cache_root / f"validated_manifest_n{target_n}_seed{args.seed}.json"
+        manifest_path = cache_root / f"validated_manifest_n{target_n}_seed{args.seed}{manifest_suffix}.json"
         manifest_path.write_text(json.dumps([x["task_id"] for x in selected], indent=2), encoding="utf-8")
         print(
             f"[DeepSWE] All N={len(selected)} tasks dispatched | langs={dict(Counter(x['language'] for x in selected))}",
