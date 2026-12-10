@@ -200,15 +200,14 @@ def build_task_env_vars(
     env["NODE_ENV"] = "development"
     env["CI"] = "true"
     # Match official Harbor task container vCPU parallelism (2-3 vCPUs) so unscoped Jest/Vitest runs
-    # cannot spawn 31 Node VMs (~12 GiB RSS) on 32-thread hosts alongside local GPU/CPU inference.
+    # cannot spawn 31 Node VMs (~12 GiB RSS) on 32-thread hosts alongside local GPU/CPU inference,
+    # while keeping 4096 MB V8 heap headroom for heavy recursive TypeScript typecheckers (e.g. dynamodb-toolbox).
     env["DEEPSWE_CPU_CAP"] = env.get("DEEPSWE_CPU_CAP", "3")
-    env["VITEST_MAX_THREADS"] = "2"
-    env["VITEST_MAX_FORKS"] = "2"
     env["RAYON_NUM_THREADS"] = "4"
     env["OMP_NUM_THREADS"] = "4"
     env["UV_THREADPOOL_SIZE"] = "4"
     cap_shim = shared_tools / "_cap_parallelism.cjs"
-    shim_flags = f"--max-old-space-size=2048 --require {cap_shim}" if cap_shim.exists() else "--max-old-space-size=2048"
+    shim_flags = f"--max-old-space-size=4096 --require {cap_shim}" if cap_shim.exists() else "--max-old-space-size=4096"
     existing_node_opts = env.get("NODE_OPTIONS", "").strip()
     if str(cap_shim) not in existing_node_opts:
         env["NODE_OPTIONS"] = f"{existing_node_opts} {shim_flags}".strip()
@@ -864,6 +863,8 @@ def main() -> None:
     ap.add_argument("--no-boost", action="store_true", help="Alias for --harness pi-stock")
     ap.add_argument("--cache-root", default=str(DEFAULT_CACHE_ROOT))
     ap.add_argument("--prepare-only", action="store_true")
+    ap.add_argument("--only-tasks", default="", help="Optional comma-separated task_ids subset to run")
+    ap.add_argument("--merge-existing", action="store_true", help="Merge updated task records into existing --out-json")
     ap.add_argument("--out-json", default=str(BENCH_DIR / "deepswe_results.json"))
     ap.add_argument("--out-md", default=str(BENCH_DIR / "DEEPSWE_RESULTS.md"))
     args = ap.parse_args()
@@ -893,7 +894,14 @@ def main() -> None:
     out_json = pathlib.Path(args.out_json)
     out_md = pathlib.Path(args.out_md)
     lock = threading.Lock()
-    records: List[Dict[str, Any]] = []
+    records_by_id: Dict[str, Dict[str, Any]] = {}
+    only_set = {x.strip() for x in args.only_tasks.split(",") if x.strip()}
+    if args.merge_existing and out_json.exists():
+        prev_data = json.loads(out_json.read_text(encoding="utf-8"))
+        for r in prev_data.get("records", []):
+            if r.get("task_id") not in only_set:
+                records_by_id[r["task_id"]] = r
+    records: List[Dict[str, Any]] = list(records_by_id.values())
 
     effective_harness = "pi-stock" if args.no_boost else args.harness
 
@@ -912,8 +920,10 @@ def main() -> None:
         )
         rec["order_idx"] = idx
         with lock:
-            records.append(rec)
-            ordered = sorted(records, key=lambda x: x["order_idx"])
+            records_by_id[tid] = rec
+            ordered = sorted(records_by_id.values(), key=lambda x: x["order_idx"])
+            records.clear()
+            records.extend(ordered)
             res_cnt = sum(1 for x in ordered if x["resolved"])
             out_json.write_text(json.dumps({"records": ordered}, indent=2), encoding="utf-8")
             write_deepswe_markdown(ordered, out_md, model_label=args.model_label, harness=effective_harness)
@@ -979,7 +989,8 @@ def main() -> None:
                     t = by_id[tid]
                     selected.append(t)
                     selected_ids.add(tid)
-                    futures.append(pool.submit(_run, (idx, t)))
+                    if not only_set or tid in only_set:
+                        futures.append(pool.submit(_run, (idx, t)))
 
         # Interleave Python / TypeScript / JavaScript selection if manifest wasn't already complete
         iterators = {lang: iter(by_lang[lang]) for lang, _ in quotas}
