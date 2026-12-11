@@ -302,6 +302,7 @@ def run_single_lcb_problem(
     port: int,
     thinking: str,
     timeout_sec: int,
+    model_label: str = "Qwen4-35B-A3B-MXFP8",
 ) -> Dict[str, Any]:
     qid = str(problem.get("question_id", ""))
     diff = str(problem.get("difficulty", ""))
@@ -323,11 +324,19 @@ def run_single_lcb_problem(
                     "models": [
                         {
                             "id": "qwen4-35b",
-                            "name": "Qwen4-35B-A3B-NVFP4",
+                            "name": model_label,
                             "reasoning": True,
                             "input": ["text"],
                             "contextWindow": 196608,
                             "maxTokens": 16384,
+                            "thinkingLevelMap": {
+                                "minimal": "low",
+                                "low": "low",
+                                "medium": "medium",
+                                "high": "high",
+                                "xhigh": "xhigh",
+                                "max": "xhigh",
+                            },
                             "compat": {
                                 "supportsDeveloperRole": False,
                                 "maxTokensField": "max_tokens",
@@ -421,10 +430,26 @@ def run_single_lcb_problem(
         }
 
 
-def write_lcb_markdown(records: List[Dict[str, Any]], out_md: pathlib.Path, total_pool: int) -> None:
+def get_boost_version() -> str:
+    try:
+        pkg = json.loads((PKG_ROOT / "package.json").read_text(encoding="utf-8"))
+        return str(pkg.get("version", "0.6.2"))
+    except Exception:
+        return "0.6.2"
+
+
+def write_lcb_markdown(
+    records: List[Dict[str, Any]],
+    out_md: pathlib.Path,
+    total_pool: int,
+    model_label: str = "Qwen4-35B-A3B-MXFP8",
+    thinking: str = "xhigh",
+    timeout_sec: int = 900,
+) -> None:
     n = len(records)
     passed = sum(1 for r in records if r["passed"])
     pct = 100.0 * passed / n if n else 0.0
+    boost_ver = get_boost_version()
 
     by_diff = {}
     for d in ("easy", "medium", "hard"):
@@ -436,31 +461,32 @@ def write_lcb_markdown(records: List[Dict[str, Any]], out_md: pathlib.Path, tota
             by_diff[d] = "n/a"
 
     lines = [
-        "# LiveCodeBench v6 Evaluation — `pi + pi-qwen4-boost (v0.2)` vs Official Reference Numbers",
+        f"# LiveCodeBench v6 Evaluation — `{model_label}` + `pi-qwen4-boost (v{boost_ver})` vs Official Reference Numbers",
         "",
         f"- **Dataset:** Official `livecodebench/code_generation_lite` (`test6.jsonl` / `v6`, stratified fixed-seed `seed=42` sample of `N={n}` out of `{total_pool}` matching exact Easy/Medium/Hard proportions)",
-        "- **Model:** `Qwen4-35B-A3B-NVFP4` (Basalt v0.7.0 + `DFlash2`, `--thinking high`)",
-        "- **Harness:** `@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v0.2.0",
+        f"- **Model:** `{model_label}` (Basalt v0.7.2 `--gpu 0,1 --gpu-mode peer`, `--thinking {thinking}`, `{timeout_sec}s` timeout)",
+        f"- **Harness:** `@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v{boost_ver} (`--thinking {thinking}`)",
         "",
         "## Comparison Against Published Qwen 35B-A3B Reference Scores",
         "",
         "| Model / Harness | LiveCodeBench v6 Pass@1 | Easy | Medium | Hard | Notes |",
         "|---|---:|---:|---:|---:|---|",
+        "| Qwen4-35B-A3B (BF16 Single-Pass Community Reference) | 70.9% | — | — | — | Single-pass (124/175 on `test6.jsonl`) |",
         "| Qwen3.5-35B-A3B (Official Alibaba Model Card Reference) | 74.6% | — | — | — | Published official reference |",
         "| Qwen3.6-35B-A3B (Official Alibaba Model Card Reference) | 80.4% | — | — | — | Published official reference |",
-        "| Qwen4-35B-A3B (Community FP4/GGUF Reference Range) | 72.0%–80.0% | — | — | — | Single-pass / stock harness range |",
-        f"| **Qwen4-35B-A3B-NVFP4 + `pi-qwen4-boost` (v0.2)** | **{pct:.1f}% ({passed}/{n})** | **{by_diff['easy']}** | **{by_diff['medium']}** | **{by_diff['hard']}** | **Agentic `verify_probe` + `adversarial_check`** |",
+        "| Qwen4-35B-A3B-NVFP4 + `pi-qwen4-boost` (v0.2.0) | 85.0% (34/40) | 10/10 (100.0%) | 11/12 (91.7%) | 13/18 (72.2%) | Prior v0.2 run (`--thinking high`, `270s` cap) |",
+        f"| **`{model_label}` + `pi-qwen4-boost` (v{boost_ver})** | **{pct:.1f}% ({passed}/{n})** | **{by_diff['easy']}** | **{by_diff['medium']}** | **{by_diff['hard']}** | **Agentic `verify_probe` + `adversarial_check` (`--thinking {thinking}`)** |",
         "",
         "## Per-Problem Results",
         "",
-        "| # | ID | Platform | Difficulty | Result | Official Tests | Time | Tools Used |",
-        "|---:|---|---|---|---|---:|---:|---|",
+        "| # | ID | Platform | Difficulty | Result | Official Tests | Time | Turns | Tools Used |",
+        "|---:|---|---|---|---|---:|---:|---:|---|",
     ]
     for idx, r in enumerate(records, start=1):
         res_str = "**PASS**" if r["passed"] else f"FAIL ({r['reason'][:40]})"
         tools_str = ",".join(sorted(set(r["tool_calls"]))) or "none"
         lines.append(
-            f"| {idx} | `{r['question_id']}` | {r['platform']} | {r['difficulty']} | {res_str} | {r['passed_tests']}/{r['total_tests']} | {r['elapsed_sec']}s | {tools_str} |"
+            f"| {idx} | `{r['question_id']}` | {r['platform']} | {r['difficulty']} | {res_str} | {r['passed_tests']}/{r['total_tests']} | {r['elapsed_sec']}s | {r.get('turns', 0)} | {tools_str} |"
         )
     out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -473,13 +499,23 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=18125)
     ap.add_argument("--thinking", default="high")
     ap.add_argument("--timeout", type=int, default=270)
+    ap.add_argument("--model-label", default="Qwen4-35B-A3B-MXFP8 (fp16 KV)")
+    ap.add_argument("--resume", action="store_true", help="Resume from existing --out-json completed records")
     ap.add_argument("--out-json", default=str(BENCH_DIR / "lcb_v6_results.json"))
     ap.add_argument("--out-md", default=str(BENCH_DIR / "LIVECODEBENCH_RESULTS.md"))
     args = ap.parse_args()
 
-    from huggingface_hub import hf_hub_download
+    cached_snaps = sorted(
+        pathlib.Path.home().glob(
+            ".cache/huggingface/hub/datasets--livecodebench--code_generation_lite/snapshots/*/test6.jsonl"
+        )
+    )
+    if cached_snaps:
+        t6_path = str(cached_snaps[-1])
+    else:
+        from huggingface_hub import hf_hub_download
 
-    t6_path = hf_hub_download("livecodebench/code_generation_lite", "test6.jsonl", repo_type="dataset")
+        t6_path = hf_hub_download("livecodebench/code_generation_lite", "test6.jsonl", repo_type="dataset")
     all_rows = [json.loads(line) for line in open(t6_path, encoding="utf-8")]
     selected = select_stratified_lcb_v6(all_rows, args.sample_size, seed=args.seed)
 
@@ -493,6 +529,17 @@ def main() -> None:
     out_md = pathlib.Path(args.out_md)
     lock = threading.Lock()
     records: List[Dict[str, Any]] = []
+    done_qids: set[str] = set()
+    if args.resume and out_json.exists():
+        existing = json.loads(out_json.read_text(encoding="utf-8")).get("records", [])
+        qid_to_idx = {str(p.get("question_id", "")): i for i, p in enumerate(selected)}
+        for r in existing:
+            qid = str(r.get("question_id", ""))
+            if qid in qid_to_idx and qid not in done_qids:
+                r["order_idx"] = qid_to_idx[qid]
+                records.append(r)
+                done_qids.add(qid)
+        print(f"[LCB-v6] Resumed {len(records)}/{len(selected)} completed problems from {out_json}", flush=True)
 
     def _task(idx_prob: Tuple[int, Dict[str, Any]]) -> Dict[str, Any]:
         idx, prob = idx_prob
@@ -500,14 +547,27 @@ def main() -> None:
             f"[LCB START {idx + 1}/{len(selected)}] {prob['question_id']} ({prob['platform']}/{prob['difficulty']}): {prob['question_title']}",
             flush=True,
         )
-        rec = run_single_lcb_problem(prob, port=args.port, thinking=args.thinking, timeout_sec=args.timeout)
+        rec = run_single_lcb_problem(
+            prob,
+            port=args.port,
+            thinking=args.thinking,
+            timeout_sec=args.timeout,
+            model_label=args.model_label,
+        )
         rec["order_idx"] = idx
         with lock:
             records.append(rec)
             ordered = sorted(records, key=lambda x: x["order_idx"])
             passed_so_far = sum(1 for x in ordered if x["passed"])
             out_json.write_text(json.dumps({"records": ordered}, indent=2), encoding="utf-8")
-            write_lcb_markdown(ordered, out_md, len(all_rows))
+            write_lcb_markdown(
+                ordered,
+                out_md,
+                len(all_rows),
+                model_label=args.model_label,
+                thinking=args.thinking,
+                timeout_sec=args.timeout,
+            )
             status = "PASS" if rec["passed"] else f"FAIL ({rec['reason']})"
             print(
                 f"[LCB DONE {len(ordered)}/{len(selected)}] {rec['question_id']} ({rec['difficulty']}) -> {status} "
@@ -516,8 +576,9 @@ def main() -> None:
             )
         return rec
 
+    pending = [(i, p) for i, p in enumerate(selected) if str(p.get("question_id", "")) not in done_qids]
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        list(pool.map(_task, list(enumerate(selected))))
+        list(pool.map(_task, pending))
 
     ordered = sorted(records, key=lambda x: x["order_idx"])
     passed_total = sum(1 for x in ordered if x["passed"])
