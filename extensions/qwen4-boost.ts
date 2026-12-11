@@ -71,6 +71,8 @@ export interface PerRunVerificationState {
 	lastDuplicateNotice: string | null;
 	consecutiveEditErrorsByFile: Map<string, number>;
 	pendingPostCompactionSpecRestore: boolean;
+	preMaterializationProbeCount: number;
+	materializationWarningsShown: number;
 }
 
 export interface DuplicateCallGuardState {
@@ -172,7 +174,7 @@ export function estimatePayloadPromptTokens(payload: Record<string, unknown>): n
 const CORE_REASONING_GUIDELINES = [
 	"Before committing to a formula, deduction, or patch, pin exact input domains, ordering/tie-break rules, type/sign/rounding semantics, deep-vs-shallow mutation isolation, and degenerate boundary cases (0, 1, -1, empty, duplicates, extremes); never assume 1/2 symmetry without verifying an explicit constraint-preserving bijection.",
 	"Before your first `edit` on a repository task, decompose every specification clause and locate ALL parallel touchpoints across the codebase (synchronous + asynchronous counterparts, delegating/composition wrappers, metadata/type projections, sibling backends/adapters, and public exports) so no parallel codepath is left half-updated; NEVER weaken or rewrite pre-existing `HEAD` test assertions to mask a breaking change.",
-	"Never verify only happy paths, and never break legacy callers: probe negative/rejection paths (invalid/malformed inputs and exact exception/error/status types), explicit-vs-implicit override/collision precedence, opt-out/disabled flags (`false`/`None`), boundary/chunk-split states, AND default/legacy backward-compatibility via `verify_probe` without leaving untracked scratch files, and run the full repository test suite (including functional/integration directories, not just a single test file).",
+	"Never verify only happy paths, and never break legacy callers: materialize a working candidate to target workspace file(s) early rather than running >2 standalone ephemeral probes with nothing on disk, test speculative rewrites in `verify_probe` before overwriting a verified file on disk, probe negative/rejection paths (invalid/malformed inputs and exact exception/error/status types), explicit-vs-implicit override/collision precedence, opt-out/disabled flags (`false`/`None`), boundary/chunk-split states, AND default/legacy backward-compatibility via `verify_probe` without leaving untracked scratch files, and run the full repository test suite (including functional/integration directories, not just a single test file).",
 ];
 
 const SHARED_CODE_REVIEW_SYSTEM_PROMPT =
@@ -470,6 +472,97 @@ export function evaluateEditThrash(
 		`2) Re-check exact specification, type, and caller contracts from first principles rather than layering workarounds, and ` +
 		`3) Run \`verify_probe\` or \`adversarial_check(mode="code_review")\` before making further edits.`
 	);
+}
+
+export function evaluatePreMaterializationProbe(
+	dirtyFileCount: number,
+	preMaterializationProbeCount: number,
+	materializationWarningsShown: number,
+): string | null {
+	if (dirtyFileCount > 0 || materializationWarningsShown >= 2) return null;
+	if (materializationWarningsShown === 0 && preMaterializationProbeCount >= 3) {
+		return (
+			`[Workspace Materialization Checkpoint] You have executed ${preMaterializationProbeCount} ephemeral execution probes without writing or editing any workspace files on disk yet (\`verify_probe\` auto-deletes its temporary script). ` +
+			`If this task requires creating or modifying workspace source file(s), materialize your best working implementation to disk via \`write\`/\`edit\` NOW so a runnable checkpoint exists on disk, then import and test that on-disk file in subsequent \`verify_probe\` runs (and never overwrite a verified on-disk file with a speculative rewrite before testing the rewrite in \`verify_probe\` first). ` +
+			`(If this is a pure Q&A or read-only analysis task requiring no file changes, disregard this checkpoint.)`
+		);
+	}
+	if (materializationWarningsShown === 1 && preMaterializationProbeCount >= 6) {
+		return (
+			`[Urgent Materialization Warning] ${preMaterializationProbeCount} ephemeral probes have executed with ZERO workspace files written or edited on disk. ` +
+			`Remaining turn/time budget can expire with an empty workspace if you continue probing only in memory: immediately materialize your best working candidate onto disk via \`write\`/\`edit\` before running any further probes (unless no file changes are requested).`
+		);
+	}
+	return null;
+}
+
+export function createInitialPerRunVerificationState(): PerRunVerificationState {
+	return {
+		dirtyCodeFiles: new Set<string>(),
+		verifiedSinceLastEdit: true,
+		negativeProbeVerified: false,
+		adversarialCheckCount: 0,
+		settleGuardCount: 0,
+		activeUserPrompt: "",
+		repoTestRunSeen: false,
+		repoTestsPassedSinceLastEdit: true,
+		broadRepoTestsPassedSinceLastEdit: true,
+		postAdversarialEditPendingRetest: false,
+		tsTypecheckPending: false,
+		readOutlineHintsShown: 0,
+		codeSliceUsed: false,
+		editCountsByFile: new Map<string, number>(),
+		editsSinceLastAudit: 0,
+		thrashWarningCount: 0,
+		warnedMutatedTestFiles: new Set<string>(),
+		lastToolCallSig: "",
+		consecutiveDuplicateCalls: 0,
+		recentReadOnlyCallSigs: [],
+		lastDuplicateNotice: null,
+		consecutiveEditErrorsByFile: new Map<string, number>(),
+		pendingPostCompactionSpecRestore: false,
+		preMaterializationProbeCount: 0,
+		materializationWarningsShown: 0,
+	};
+}
+
+export function resetPerRunVerificationState(state: PerRunVerificationState, cwd?: string): void {
+	state.dirtyCodeFiles.clear();
+	state.verifiedSinceLastEdit = true;
+	state.negativeProbeVerified = false;
+	state.adversarialCheckCount = 0;
+	state.settleGuardCount = 0;
+	state.repoTestRunSeen = cwd ? workspaceHasTestSuite(cwd) : false;
+	state.repoTestsPassedSinceLastEdit = true;
+	state.broadRepoTestsPassedSinceLastEdit = true;
+	state.postAdversarialEditPendingRetest = false;
+	state.tsTypecheckPending = false;
+	state.readOutlineHintsShown = 0;
+	state.codeSliceUsed = false;
+	state.editCountsByFile.clear();
+	state.editsSinceLastAudit = 0;
+	state.thrashWarningCount = 0;
+	state.warnedMutatedTestFiles.clear();
+	state.lastToolCallSig = "";
+	state.consecutiveDuplicateCalls = 0;
+	state.recentReadOnlyCallSigs.length = 0;
+	state.lastDuplicateNotice = null;
+	state.consecutiveEditErrorsByFile.clear();
+	state.pendingPostCompactionSpecRestore = false;
+	state.preMaterializationProbeCount = 0;
+	state.materializationWarningsShown = 0;
+}
+
+export function shouldRunPreSettleCheck(event: {
+	outcome: string;
+	continue: boolean;
+	context: { llmMessages: ReadonlyArray<{ role: string }> };
+}): boolean {
+	if (event.outcome !== "completed" || event.continue) return false;
+	// In @earendil-works/pi-coding-agent v1.8+, `event.context.canContinue` is `false` prior to appending
+	// a `custom_message` whenever the assistant just finished speaking (`finalRole === "assistant"`), and
+	// becomes `true` after `entries` are committed. Only require non-empty conversation history here.
+	return event.context.llmMessages.some((m) => m.role !== "system");
 }
 
 function canonicalizeValueForSignature(val: unknown, toolName: string, cwd?: string, keyName?: string): unknown {
@@ -858,7 +951,7 @@ export function evaluateSettlementGate(
 	const numbered = requiredSteps.map((s, idx) => `${idx + 1}. ${s}`).join(" ");
 	const promptMessage =
 		`[Negative-Path & Specification Gate] Modified source file(s) (${modifiedList}) currently lack complete verification (${missingReasons.join(", ")}). ` +
-		`Before concluding: ${numbered} Fix any discovered failure and confirm existing project tests pass.${testIntegritySuffix}`;
+		`Before concluding: ${numbered} Keep your verified on-disk implementation intact unless a concrete failing witness is reproduced first, fix any discovered failure, and confirm existing project tests pass.${testIntegritySuffix}`;
 
 	return {
 		shouldBlock: true,
@@ -1602,31 +1695,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		forceAllModels: process.env.QWEN_BOOST_FORCE === "1",
 	};
 
-	const runState: PerRunVerificationState = {
-		dirtyCodeFiles: new Set<string>(),
-		verifiedSinceLastEdit: true,
-		negativeProbeVerified: false,
-		adversarialCheckCount: 0,
-		settleGuardCount: 0,
-		activeUserPrompt: "",
-		repoTestRunSeen: false,
-		repoTestsPassedSinceLastEdit: true,
-		broadRepoTestsPassedSinceLastEdit: true,
-		postAdversarialEditPendingRetest: false,
-		tsTypecheckPending: false,
-		readOutlineHintsShown: 0,
-		codeSliceUsed: false,
-		editCountsByFile: new Map<string, number>(),
-		editsSinceLastAudit: 0,
-		thrashWarningCount: 0,
-		warnedMutatedTestFiles: new Set<string>(),
-		lastToolCallSig: "",
-		consecutiveDuplicateCalls: 0,
-		recentReadOnlyCallSigs: [],
-		lastDuplicateNotice: null,
-		consecutiveEditErrorsByFile: new Map<string, number>(),
-		pendingPostCompactionSpecRestore: false,
-	};
+	const runState: PerRunVerificationState = createInitialPerRunVerificationState();
 
 	pi.registerFlag("no-qwen-boost", {
 		description: "Disable pi-qwen4-boost hooks for this run",
@@ -1685,9 +1754,13 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	});
 
 	// -------------------------------------------------------------------------
-	// 3. Cache-Safe Reasoning & Verification Guidelines + Compaction Anchor
+	// 3. Cache-Safe Reasoning Guidelines, Per-Prompt State Reset & Compaction Anchor
 	// -------------------------------------------------------------------------
-	pi.on("before_agent_start", (event) => {
+	// IMPORTANT: Reset `runState` in `before_agent_start` (fired once per top-level user/idle-custom
+	// prompt), NOT in `agent_start` (which fires on every `agent.continue()` after `session_compact`,
+	// auto-retry, and `agent_before_settle` continuation).
+	pi.on("before_agent_start", (event, ctx) => {
+		resetPerRunVerificationState(runState, ctx.cwd);
 		if (event.messageType === "user" && typeof event.prompt === "string" && event.prompt.trim()) {
 			runState.activeUserPrompt = event.prompt.trim();
 		}
@@ -1710,30 +1783,6 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	// -------------------------------------------------------------------------
 	// 4. Per-Run Post-Edit Verification State & Two-Tier Settlement Guard
 	// -------------------------------------------------------------------------
-	pi.on("agent_start", (_event, ctx) => {
-		runState.dirtyCodeFiles.clear();
-		runState.verifiedSinceLastEdit = true;
-		runState.negativeProbeVerified = false;
-		runState.adversarialCheckCount = 0;
-		runState.settleGuardCount = 0;
-		runState.repoTestRunSeen = workspaceHasTestSuite(ctx.cwd);
-		runState.repoTestsPassedSinceLastEdit = true;
-		runState.broadRepoTestsPassedSinceLastEdit = true;
-		runState.postAdversarialEditPendingRetest = false;
-		runState.tsTypecheckPending = false;
-		runState.readOutlineHintsShown = 0;
-		runState.codeSliceUsed = false;
-		runState.editCountsByFile.clear();
-		runState.editsSinceLastAudit = 0;
-		runState.thrashWarningCount = 0;
-		runState.warnedMutatedTestFiles.clear();
-		runState.lastToolCallSig = "";
-		runState.consecutiveDuplicateCalls = 0;
-		runState.recentReadOnlyCallSigs.length = 0;
-		runState.lastDuplicateNotice = null;
-		runState.consecutiveEditErrorsByFile.clear();
-		runState.pendingPostCompactionSpecRestore = false;
-	});
 
 	pi.on("tool_result", (event, ctx) => {
 		if (!isBoostEnabled() || event.parentToolCallId) return undefined;
@@ -1845,41 +1894,65 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 						trailingNotices.push(thrashMsg);
 					}
 				}
-			} else if (event.toolName === "verify_probe" && !event.isError) {
-				const details = event.details as
-					| { exitCode?: number | null; hasNegativeCoverage?: boolean; typecheckClean?: boolean }
-					| undefined;
-				if (details?.exitCode === 0) {
-					runState.verifiedSinceLastEdit = true;
-					if (details.hasNegativeCoverage) {
-						runState.negativeProbeVerified = true;
+			} else {
+				const bashCmd =
+					event.toolName === "bash" && typeof event.input?.command === "string" ? event.input.command : "";
+				const isPreMaterializationExecProbe =
+					runState.dirtyCodeFiles.size === 0 &&
+					(event.toolName === "verify_probe" ||
+						(event.toolName === "bash" &&
+							isVerificationBashCommand(bashCmd) &&
+							!isRepoTestSuiteCommand(bashCmd) &&
+							!isTsTypecheckCommand(bashCmd)));
+
+				if (isPreMaterializationExecProbe) {
+					runState.preMaterializationProbeCount += 1;
+					const matMsg = evaluatePreMaterializationProbe(
+						runState.dirtyCodeFiles.size,
+						runState.preMaterializationProbeCount,
+						runState.materializationWarningsShown,
+					);
+					if (matMsg) {
+						runState.materializationWarningsShown += 1;
+						trailingNotices.push(matMsg);
 					}
-					if (details.typecheckClean) {
+				}
+
+				if (event.toolName === "verify_probe" && !event.isError) {
+					const details = event.details as
+						| { exitCode?: number | null; hasNegativeCoverage?: boolean; typecheckClean?: boolean }
+						| undefined;
+					if (details?.exitCode === 0) {
+						runState.verifiedSinceLastEdit = true;
+						if (details.hasNegativeCoverage) {
+							runState.negativeProbeVerified = true;
+						}
+						if (details.typecheckClean) {
+							runState.tsTypecheckPending = false;
+						}
+					}
+				} else if (event.toolName === "adversarial_check" && !event.isError) {
+					const details = event.details as { mode?: string } | undefined;
+					if (details?.mode === "code_review" || runState.dirtyCodeFiles.size > 0) {
+						runState.adversarialCheckCount += 1;
+						runState.editsSinceLastAudit = 0;
+						runState.editCountsByFile.clear();
+					}
+				} else if (event.toolName === "bash" && !event.isError) {
+					if (isVerificationBashCommand(bashCmd)) {
+						runState.verifiedSinceLastEdit = true;
+					}
+					if (isRepoTestSuiteCommand(bashCmd)) {
+						runState.repoTestRunSeen = true;
+						runState.repoTestsPassedSinceLastEdit = true;
+						runState.postAdversarialEditPendingRetest = false;
+						if (isBroadRepoTestCommand(bashCmd)) {
+							runState.broadRepoTestsPassedSinceLastEdit = true;
+						}
+					}
+					if (isTsTypecheckCommand(bashCmd)) {
 						runState.tsTypecheckPending = false;
 					}
-				}
-			} else if (event.toolName === "adversarial_check" && !event.isError) {
-				const details = event.details as { mode?: string } | undefined;
-				if (details?.mode === "code_review" || runState.dirtyCodeFiles.size > 0) {
-					runState.adversarialCheckCount += 1;
-					runState.editsSinceLastAudit = 0;
-					runState.editCountsByFile.clear();
-				}
-			} else if (event.toolName === "bash" && !event.isError) {
-				const cmd = typeof event.input?.command === "string" ? event.input.command : "";
-				if (isVerificationBashCommand(cmd)) {
-					runState.verifiedSinceLastEdit = true;
-				}
-				if (isRepoTestSuiteCommand(cmd)) {
-					runState.repoTestRunSeen = true;
-					runState.repoTestsPassedSinceLastEdit = true;
-					runState.postAdversarialEditPendingRetest = false;
-					if (isBroadRepoTestCommand(cmd)) {
-						runState.broadRepoTestsPassedSinceLastEdit = true;
-					}
-				}
-				if (isTsTypecheckCommand(cmd)) {
-					runState.tsTypecheckPending = false;
 				}
 			}
 		}
@@ -1904,7 +1977,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_before_settle", (event, ctx) => {
 		if (!isBoostEnabled() || !config.verifyGuard) return;
-		if (event.outcome !== "completed" || event.continue || !event.context.canContinue) return;
+		if (!shouldRunPreSettleCheck(event)) return;
 
 		const mutatedHeadTestFiles = inspectModifiedHeadTests(ctx.cwd).map((m) => m.relPath);
 		const gate = evaluateSettlementGate({
@@ -1917,6 +1990,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		return {
 			continue: true,
 			entries: [
+				...event.entries,
 				{
 					type: "custom_message",
 					customType: "qwen4-boost-verify-guard",
@@ -2359,6 +2433,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		resetPerRunVerificationState(runState, ctx.cwd);
 		runState.activeUserPrompt = "";
 		updateFooterStatus(ctx);
 	});

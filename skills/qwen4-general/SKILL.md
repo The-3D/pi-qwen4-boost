@@ -31,6 +31,7 @@ In multi-file or large-file (>300-line) repositories:
 
 ## 3. Probe Negative, Conflict, Type-Level & Differential Paths (`verify_probe`) + Full Repo Test Suite
 
+- **Materialize on disk early & protect verified checkpoints**: Because `verify_probe` auto-deletes its temporary script, write/edit your working candidate onto target workspace file(s) early (never run >2 standalone ephemeral probes with zero workspace files materialized on disk), import and test the actual on-disk file in subsequent `verify_probe` calls, and never overwrite a verified on-disk file with a speculative rewrite before testing the rewrite in `verify_probe` first.
 - Use `verify_probe` (`python` or `node` — which natively executes TypeScript `.ts`/`.tsx`, extensionless `./src/...` imports, and `tsconfig.json` `paths`, and auto-deletes its temporary runner file!) instead of creating untracked scratch test files inside the repository.
 - In TypeScript repositories, pass `checkTypes: true` to `verify_probe(runtime="node", checkTypes=true, ...)` (supports `@ts-expect-error`) to verify compile-time generic inference and overload signatures alongside runtime behavior.
 - **Never stop at happy-path examples.** Every code-verification probe MUST exercise adversarial & backward-compatibility cases:

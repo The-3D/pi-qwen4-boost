@@ -1,6 +1,7 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
@@ -14,18 +15,22 @@ import {
 	computeTargetMaxTokens,
 	consumePostCompactionSpecAnchor,
 	countPayloadToolResults,
+	createInitialPerRunVerificationState,
 	estimatePayloadPromptTokens,
 	evaluateConsecutiveEditFailure,
 	evaluateDuplicateToolCallGuard,
 	evaluateEditThrash,
+	evaluatePreMaterializationProbe,
 	evaluateSettlementGate,
 	inspectModifiedHeadTests,
 	isBroadRepoTestCommand,
 	isRepoTestSuiteCommand,
 	isTsTypecheckCommand,
 	isVerificationBashCommand,
+	resetPerRunVerificationState,
 	sanitizeBashToolInput,
 	shouldApplyTokenGuard,
+	shouldRunPreSettleCheck,
 	type DuplicateCallGuardState,
 } from "../extensions/qwen4-boost.ts";
 import { runEphemeralProbe } from "../src/probe-runner.ts";
@@ -1125,5 +1130,259 @@ describe("v0.6 strict-tsconfig probe isolation, temperature guard, HEAD test-tam
 
 		const prompts = buildCodeReviewPrompts(state.activeUserPrompt, "", "Candidate fix");
 		assert.match(prompts.branch1User, /numbered specification-clause checklist \(`\[C1\]`, `\[C2\]`/);
+	});
+});
+
+describe("v0.6.3 materialization guard, continuation-safe state reset, and real pi agent_before_settle integration", () => {
+	it("emits Tier-1 and Tier-2 workspace materialization checkpoints only when dirtyCodeFiles is empty", () => {
+		assert.equal(evaluatePreMaterializationProbe(0, 1, 0), null);
+		assert.equal(evaluatePreMaterializationProbe(0, 2, 0), null);
+
+		const tier1 = evaluatePreMaterializationProbe(0, 3, 0);
+		assert.ok(tier1);
+		assert.match(tier1, /\[Workspace Materialization Checkpoint\]/);
+		assert.match(tier1, /3 ephemeral execution probes/);
+
+		// Suppressed between Tier 1 and Tier 2
+		assert.equal(evaluatePreMaterializationProbe(0, 4, 1), null);
+		assert.equal(evaluatePreMaterializationProbe(0, 5, 1), null);
+
+		const tier2 = evaluatePreMaterializationProbe(0, 6, 1);
+		assert.ok(tier2);
+		assert.match(tier2, /\[Urgent Materialization Warning\]/);
+
+		// Max 2 warnings per run, and completely silent once any workspace file is written/edited
+		assert.equal(evaluatePreMaterializationProbe(0, 8, 2), null);
+		assert.equal(evaluatePreMaterializationProbe(1, 3, 0), null);
+	});
+
+	it("evaluates shouldRunPreSettleCheck cleanly even when finalRole is assistant (canContinue=false before draft append)", () => {
+		assert.equal(
+			shouldRunPreSettleCheck({
+				outcome: "completed",
+				continue: false,
+				context: {
+					llmMessages: [
+						{ role: "system" },
+						{ role: "user" },
+						{ role: "assistant" },
+					],
+				},
+			}),
+			true,
+		);
+		assert.equal(
+			shouldRunPreSettleCheck({
+				outcome: "aborted",
+				continue: false,
+				context: { llmMessages: [{ role: "user" }, { role: "assistant" }] },
+			}),
+			false,
+		);
+		assert.equal(
+			shouldRunPreSettleCheck({
+				outcome: "completed",
+				continue: true,
+				context: { llmMessages: [{ role: "user" }, { role: "assistant" }] },
+			}),
+			false,
+		);
+
+		const st = createInitialPerRunVerificationState();
+		st.activeUserPrompt = "Implement feature X";
+		st.dirtyCodeFiles.add("src/x.ts");
+		st.pendingPostCompactionSpecRestore = true;
+		st.settleGuardCount = 1;
+		// Top-level prompt reset clears per-run state cleanly
+		resetPerRunVerificationState(st);
+		assert.equal(st.dirtyCodeFiles.size, 0);
+		assert.equal(st.settleGuardCount, 0);
+		assert.equal(st.pendingPostCompactionSpecRestore, false);
+	});
+
+	it("fires Workspace Materialization Checkpoint and agent_before_settle end-to-end inside a real pi CLI run", async () => {
+		const pkgRoot = path.resolve(import.meta.dirname, "..");
+		const piBin = path.join(pkgRoot, "node_modules", ".bin", "pi");
+		const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-ws-v063-"));
+		const agDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-ag-v063-"));
+
+		const observedPayloads: Array<Record<string, unknown>> = [];
+		let callIdx = 0;
+
+		const buildSseToolCall = (callId: string, toolName: string, argsObj: Record<string, unknown>) => {
+			const chunks = [
+				{
+					id: `chatcmpl-${callId}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [
+						{
+							index: 0,
+							delta: {
+								role: "assistant",
+								tool_calls: [
+									{
+										index: 0,
+										id: callId,
+										type: "function",
+										function: { name: toolName, arguments: JSON.stringify(argsObj) },
+									},
+								],
+							},
+							finish_reason: null,
+						},
+					],
+				},
+				{
+					id: `chatcmpl-${callId}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+					usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+				},
+			];
+			return `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`;
+		};
+
+		const buildSseText = (id: string, text: string) => {
+			const chunks = [
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
+				},
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+					usage: { prompt_tokens: 120, completion_tokens: 15, total_tokens: 135 },
+				},
+			];
+			return `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`;
+		};
+
+		const server = http.createServer((req, res) => {
+			let body = "";
+			req.on("data", (chunk) => {
+				body += chunk;
+			});
+			req.on("end", () => {
+				const parsed = JSON.parse(body) as Record<string, unknown>;
+				observedPayloads.push(parsed);
+				const step = callIdx++;
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				if (step === 0) {
+					res.end(buildSseToolCall("tc_p1", "verify_probe", { runtime: "python", code: "print('p1')" }));
+				} else if (step === 1) {
+					res.end(buildSseToolCall("tc_p2", "verify_probe", { runtime: "python", code: "print('p2')" }));
+				} else if (step === 2) {
+					res.end(buildSseToolCall("tc_p3", "verify_probe", { runtime: "python", code: "print('p3')" }));
+				} else if (step === 3) {
+					res.end(
+						buildSseToolCall("tc_w1", "write", {
+							path: "mod.py",
+							content: "def add(a, b):\n    return a + b\n",
+						}),
+					);
+				} else if (step === 4) {
+					// Attempt to settle prematurely right after writing mod.py with zero post-edit verification!
+					res.end(buildSseText("premature_stop", "Implemented mod.py."));
+				} else {
+					// Continuation turn triggered by agent_before_settle!
+					res.end(buildSseText("settled_stop", "Acknowledged verification gate and finalized."));
+				}
+			});
+		});
+
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+		try {
+			const addr = server.address();
+			assert.ok(addr && typeof addr === "object");
+			const port = addr.port;
+
+			fs.writeFileSync(
+				path.join(agDir, "models.json"),
+				JSON.stringify(
+					{
+						providers: {
+							basalt: {
+								baseUrl: `http://127.0.0.1:${port}/v1`,
+								api: "openai-completions",
+								apiKey: "local",
+								models: [
+									{
+										id: "qwen4-35b",
+										name: "Qwen4-35B-A3B-Test",
+										reasoning: true,
+										input: ["text"],
+										contextWindow: 196608,
+										maxTokens: 16384,
+									},
+								],
+							},
+						},
+					},
+					null,
+					2,
+				),
+				"utf8",
+			);
+			fs.writeFileSync(
+				path.join(agDir, "settings.json"),
+				JSON.stringify({ packages: [pkgRoot] }, null, 2),
+				"utf8",
+			);
+
+			const exitCode = await new Promise<number | null>((resolve, reject) => {
+				const child = spawn(
+					piBin,
+					[
+						"--agent-dir",
+						agDir,
+						"--no-session",
+						"--provider",
+						"basalt",
+						"--model",
+						"qwen4-35b",
+						"--thinking",
+						"high",
+						"--mode",
+						"json",
+						"-p",
+						"Create mod.py with add(a, b).",
+					],
+					{ cwd: wsDir, stdio: ["ignore", "pipe", "pipe"] },
+				);
+				child.on("error", reject);
+				child.on("close", (code) => resolve(code));
+			});
+
+			assert.equal(exitCode, 0);
+			// Step 0,1,2 (3 probes) -> Step 3 (write) -> Step 4 (premature stop) -> agent_before_settle continues -> Step 5 (final stop; settleGuardCount=1 prevents loop!)
+			assert.equal(
+				observedPayloads.length,
+				6,
+				`Expected 6 LLM turns (including 1 agent_before_settle continuation), got ${observedPayloads.length}`,
+			);
+
+			// Payload #3 (right after 3rd pre-materialization verify_probe) MUST contain [Workspace Materialization Checkpoint]!
+			const step3Serialized = JSON.stringify(observedPayloads[3]);
+			assert.match(step3Serialized, /\[Workspace Materialization Checkpoint\]/);
+
+			// Payload #5 (the continuation turn triggered by agent_before_settle!) MUST contain [Negative-Path & Specification Gate]!
+			const step5Serialized = JSON.stringify(observedPayloads[5]);
+			assert.match(step5Serialized, /\[Negative-Path & Specification Gate\]/);
+			assert.match(step5Serialized, /unverified_latest_edit/);
+		} finally {
+			server.close();
+			fs.rmSync(wsDir, { recursive: true, force: true });
+			fs.rmSync(agDir, { recursive: true, force: true });
+		}
 	});
 });

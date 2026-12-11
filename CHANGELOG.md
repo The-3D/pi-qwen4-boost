@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.3
+
+- **Pre-Materialization Ephemeral-Probe Guard & Verified Checkpoint Protection (`evaluatePreMaterializationProbe`, `tool_result`, `evaluateSettlementGate`)**:
+  - Tracks ephemeral execution probes (`verify_probe` and non-read-only, non-test-suite `bash` verification commands) executed while zero workspace files have been written or edited (`dirtyCodeFiles.size === 0`), appending bounded KV-cache-safe `[Workspace Materialization Checkpoint]` (at `>= 3` probes) and `[Urgent Materialization Warning]` (at `>= 6` probes) notices on `tool_result` so standalone/greenfield tasks materialize runnable checkpoints on disk early and test speculative rewrites in `verify_probe` before overwriting verified files.
+- **`pi-coding-agent` v1.8+ `agent_before_settle` Boundary Fix (`shouldRunPreSettleCheck`)**:
+  - Removed the broken `!event.context.canContinue` guard on `agent_before_settle` (in `pi-coding-agent` v1.8+, `event.context.canContinue` is `false` prior to appending a `custom_message` whenever `finalRole === "assistant"`, and is re-evaluated after committing `[...event.entries, draft]`) and properly chained `...event.entries`, reviving the Two-Tier Negative-Path, Broad-Suite & Post-Audit Pass-to-Pass Settlement Gate in real `pi` sessions.
+- **Continuation-Safe Per-Prompt State Reset (`before_agent_start` vs `agent_start`, `resetPerRunVerificationState`)**:
+  - Moved per-run verification state reset out of `agent_start` (which `pi-agent-core` emits on every `agent.continue()` after `session_compact`, auto-retry, and `agent_before_settle`) into `before_agent_start` (fired once per top-level user/idle-custom prompt), preserving `pendingPostCompactionSpecRestore`, `dirtyCodeFiles`, `adversarialCheckCount`, and `settleGuardCount` across mid-run compaction and pre-settlement continuations.
+
 ## 0.6.2
 
 - **Duplicate & Ping-Pong Tool-Call Circuit Breaker (`evaluateDuplicateToolCallGuard`, `evaluateConsecutiveEditFailure`)**:
