@@ -806,9 +806,10 @@ def write_deepswe_markdown(
     p2p_pct = (100.0 * tot_p2p_p / tot_p2p_t) if tot_p2p_t else 0.0
 
     if harness == "pi-boost":
-        harness_tag = "`pi-qwen4-boost (v0.6.1)`"
-        harness_desc = f"`@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v0.6.1 (`--thinking {thinking}`)"
-        notes_desc = f"Frozen domain-neutral v0.6.1 (`--thinking {thinking}`, {f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
+        pkg_ver = json.loads((PKG_ROOT / "package.json").read_text(encoding="utf-8")).get("version", "0.6.2")
+        harness_tag = f"`pi-qwen4-boost (v{pkg_ver})`"
+        harness_desc = f"`@earendil-works/pi-coding-agent` v1.8.0 + `pi-qwen4-boost` v{pkg_ver} (`--thinking {thinking}`)"
+        notes_desc = f"Domain-neutral v{pkg_ver} (`--thinking {thinking}`, {f2p_pct:.1f}% F2P, {p2p_pct:.2f}% P2P)"
     elif harness == "qwen-code":
         harness_tag = "`Qwen Code (v1.0.0-preview.2)`"
         harness_desc = f"`@qwen-code/qwen-code` (`qwen` CLI v1.0.0-preview.2, `--reasoning-effort {thinking}`, `--max-output-tokens 32768`)"
