@@ -10,13 +10,13 @@ General reasoning and multi-file software-engineering accuracy package for [`@ea
 
 ### 1. Public Industry Benchmarks vs. Official Published Reference Numbers
 
-Evaluated on official public datasets (`datacurve-ai/deep-swe` v1.1, `princeton-nlp/SWE-bench_Verified`, and `livecodebench/code_generation_lite` `test6.jsonl` / `v6`) using deterministic fixed-seed stratified sampling, running local `Qwen4-35B-A3B` (`MXFP8` / `NVFP4`) on Basalt (`--thinking high`) with `pi + pi-qwen4-boost`:
+Evaluated on official public datasets (`datacurve-ai/deep-swe` v1.1, `princeton-nlp/SWE-bench_Verified`, and `livecodebench/code_generation_lite` `test6.jsonl` / `v6`) using deterministic fixed-seed stratified sampling, running local `Qwen4-35B-A3B` (`MXFP8` / `NVFP4`) on Basalt with `pi + pi-qwen4-boost`:
 
 | Public Benchmark | `Qwen4-35B-A3B` BF16 Official Ref | `Qwen3.5-35B-A3B` Official Ref | `Qwen3.6-35B-A3B` Official Ref | Claude Opus 4.8 Ref | **`Qwen4-35B-A3B` + `pi-qwen4-boost`** |
 |---|---:|---:|---:|---:|---:|
-| **DeepSWE v1.1** ([`benchmarks/DEEPSWE_RESULTS.md`](./benchmarks/DEEPSWE_RESULTS.md)) | 61.8% | — | — | 59.0% | **58.3% (7/12, MXFP8 + v0.3)** *(95.2% F2P, 100.00% P2P; up from 50.0% on NVFP4 + v0.2)* |
+| **DeepSWE v1.1** ([`seed=0`](./benchmarks/DEEPSWE_V062_SEED0_XHIGH_FP16KV_RESULTS.md), [blind `seed=1`](./benchmarks/DEEPSWE_V062_SEED1_XHIGH_FP16KV_RESULTS.md)) | 61.8% | — | — | 59.0% | **70.8% (17/24, MXFP8 fp16 KV + v0.6.2)** *(seed=0 8/12 [66.7%], disjoint seed=1 9/12 [75.0%]; 98.59% F2P, 99.996% P2P)* |
 | **SWE-bench Verified** ([`benchmarks/SWEBENCH_RESULTS.md`](./benchmarks/SWEBENCH_RESULTS.md)) | — | 70.0% | 73.4% | 88.6% | **85.0% (17/20, NVFP4 + v0.2)** |
-| **LiveCodeBench v6** ([`benchmarks/LIVECODEBENCH_RESULTS.md`](./benchmarks/LIVECODEBENCH_RESULTS.md)) | 70.9% *(124/175)* | 74.6% | 80.4% | ~71.2% *(v5)* | **85.0% (34/40, NVFP4 + v0.2)** *(Easy 100%, Med 91.7%, Hard 72.2%)* |
+| **LiveCodeBench v6** ([`benchmarks/LIVECODEBENCH_V063_RESULTS.md`](./benchmarks/LIVECODEBENCH_V063_RESULTS.md)) | 70.9% *(124/175)* | 74.6% | 80.4% | ~71.2% *(v5)* | **90.0% (36/40, MXFP8 fp16 KV + v0.6.3)** *(Easy 100.0%, Med 91.7%, Hard 83.3%)* |
 
 ### 2. Head-to-Head Controlled Ablation: Stock `pi` vs. `pi + pi-qwen4-boost`
 

@@ -475,6 +475,7 @@ def write_lcb_markdown(
         "| Qwen3.5-35B-A3B (Official Alibaba Model Card Reference) | 74.6% | — | — | — | Published official reference |",
         "| Qwen3.6-35B-A3B (Official Alibaba Model Card Reference) | 80.4% | — | — | — | Published official reference |",
         "| Qwen4-35B-A3B-NVFP4 + `pi-qwen4-boost` (v0.2.0) | 85.0% (34/40) | 10/10 (100.0%) | 11/12 (91.7%) | 13/18 (72.2%) | Prior v0.2 run (`--thinking high`, `270s` cap) |",
+        "| Qwen4-35B-A3B-MXFP8 (fp16 KV) + `pi-qwen4-boost` (v0.6.2) | 87.5% (35/40) | 10/10 (100.0%) | 10/12 (83.3%) | 15/18 (83.3%) | Prior v0.6.2 run (`--thinking xhigh`, `900s` cap) |",
         f"| **`{model_label}` + `pi-qwen4-boost` (v{boost_ver})** | **{pct:.1f}% ({passed}/{n})** | **{by_diff['easy']}** | **{by_diff['medium']}** | **{by_diff['hard']}** | **Agentic `verify_probe` + `adversarial_check` (`--thinking {thinking}`)** |",
         "",
         "## Per-Problem Results",
