@@ -12,6 +12,7 @@ import {
 	buildAuthoritativeSpecification,
 	buildCodeReviewPrompts,
 	canonicalizeToolCallSignature,
+	captureGitDirtyAbsPaths,
 	collectWorkspaceCodeSnapshot,
 	computeFileDomainBucket,
 	computeTargetMaxTokens,
@@ -27,6 +28,7 @@ import {
 	inspectModifiedHeadTests,
 	isBroadRepoTestCommand,
 	isFrontendOrGraphicsFilePath,
+	isQuickOperationalPrompt,
 	isRepoTestSuiteCommand,
 	isTsTypecheckCommand,
 	isVerificationBashCommand,
@@ -1914,6 +1916,225 @@ describe("v0.8.0 model-driven dynamic execution phase controller & KV-aligned vi
 					"verify_probe_clean:CREATIVE_DESIGN@1",
 					"module_shift_judge:PRECISION_CODE@0.6",
 				],
+			);
+		} finally {
+			server.close();
+			fs.rmSync(wsDir, { recursive: true, force: true });
+			fs.rmSync(agDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("v0.8.1 interactive QUICK_OPS mode, pre-existing WIP git baseline exclusion, and adversarial_check spam breaker", () => {
+	it("detects operational prompts cleanly and skips mandatory adversarial_check in interactive sessions", () => {
+		assert.equal(isQuickOperationalPrompt("open a web page we were building"), true);
+		assert.equal(isQuickOperationalPrompt("can you start the dev server on port 5173"), true);
+		assert.equal(isQuickOperationalPrompt("commit and push the changes"), true);
+		assert.equal(isQuickOperationalPrompt("implement a recursive descent SQL parser with full error recovery"), false);
+		assert.equal(isQuickOperationalPrompt("fix the bug in auth token refresh race condition"), false);
+		assert.equal(parseExecutionPhase("PHASE: QUICK_OPS"), "QUICK_OPS");
+
+		// Interactive TUI session (ctx.hasUI = true) with clean build does NOT demand adversarial_check or negative probe
+		const interactiveClean = evaluateSettlementGate({
+			dirtyCodeFiles: new Set(["src/App.tsx", "src/header.tsx"]),
+			verifiedSinceLastEdit: false,
+			negativeProbeVerified: false,
+			adversarialCheckCount: 0,
+			settleGuardCount: 0,
+			interactiveSession: true,
+		});
+		assert.equal(interactiveClean.shouldBlock, false);
+
+		// Interactive TUI session still catches pending TS typecheck once without demanding adversarial_check
+		const interactivePendingTs = evaluateSettlementGate({
+			dirtyCodeFiles: new Set(["src/App.tsx"]),
+			verifiedSinceLastEdit: false,
+			negativeProbeVerified: false,
+			adversarialCheckCount: 0,
+			settleGuardCount: 0,
+			tsTypecheckPending: true,
+			interactiveSession: true,
+		});
+		assert.equal(interactivePendingTs.shouldBlock, true);
+		assert.deepEqual(interactivePendingTs.missingReasons, ["missing_ts_typecheck"]);
+		assert.doesNotMatch(interactivePendingTs.promptMessage, /adversarial_check/);
+	});
+
+	it("excludes pre-existing uncommitted user WIP files from collectWorkspaceCodeSnapshot and inspectModifiedHeadTests", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-wip-base-"));
+		try {
+			execFileSync("git", ["init", "-q"], { cwd: tmpDir });
+			execFileSync("git", ["config", "user.email", "t@e.com"], { cwd: tmpDir });
+			execFileSync("git", ["config", "user.name", "T"], { cwd: tmpDir });
+
+			fs.writeFileSync(path.join(tmpDir, "legacy_wip.ts"), "export const OLD = 1;\n", "utf8");
+			fs.writeFileSync(path.join(tmpDir, "current_task.ts"), "export const CUR = 1;\n", "utf8");
+			execFileSync("git", ["add", "."], { cwd: tmpDir });
+			execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: tmpDir });
+
+			// User already had uncommitted WIP changes in `legacy_wip.ts` and `untracked_wip.ts` BEFORE starting the prompt!
+			fs.writeFileSync(path.join(tmpDir, "legacy_wip.ts"), "export const OLD = 2; // user WIP\n", "utf8");
+			fs.writeFileSync(path.join(tmpDir, "untracked_wip.ts"), "export const SECRET_WIP = 99;\n", "utf8");
+
+			const preExisting = captureGitDirtyAbsPaths(tmpDir);
+			assert.equal(preExisting.size, 2);
+
+			// During this prompt, the agent only edits `current_task.ts`
+			fs.writeFileSync(path.join(tmpDir, "current_task.ts"), "export const CUR = 42;\n", "utf8");
+			const snap = collectWorkspaceCodeSnapshot(tmpDir, new Set(["current_task.ts"]), 36000, preExisting);
+
+			assert.match(snap, /current_task\.ts/);
+			assert.doesNotMatch(snap, /SECRET_WIP/, "Must not scoop up pre-existing untracked user WIP files");
+			assert.doesNotMatch(snap, /=== File: legacy_wip\.ts \(modified/, "Must not treat pre-existing dirty user WIP as agent-modified");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("blocks adversarial_check outright on QUICK_OPS prompts ('open the web page we were building') and blocks >1 adversarial_check on coding prompts", async () => {
+		const pkgRoot = path.resolve(import.meta.dirname, "..");
+		const piBin = path.join(pkgRoot, "node_modules", ".bin", "pi");
+		const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-ops-ws-"));
+		const agDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-ops-ag-"));
+
+		const seenRequests: Array<Record<string, unknown>> = [];
+		let step = 0;
+
+		const buildSseToolCall = (id: string, name: string, argsObj: Record<string, unknown>) => {
+			const chunks = [
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [
+						{
+							index: 0,
+							delta: {
+								role: "assistant",
+								content: null,
+								tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(argsObj) } }],
+							},
+							finish_reason: null,
+						},
+					],
+				},
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+					usage: { prompt_tokens: 60, completion_tokens: 15, total_tokens: 75 },
+				},
+			];
+			return `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`;
+		};
+
+		const buildSseText = (id: string, text: string) => {
+			const chunks = [
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
+				},
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+					usage: { prompt_tokens: 60, completion_tokens: 10, total_tokens: 70 },
+				},
+			];
+			return `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`;
+		};
+
+		const server = http.createServer((req, res) => {
+			let body = "";
+			req.on("data", (c) => {
+				body += c;
+			});
+			req.on("end", () => {
+				const parsed = JSON.parse(body) as Record<string, unknown>;
+				seenRequests.push(parsed);
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				const cur = step++;
+				if (cur === 0) {
+					// Simulate model mistakenly trying to run adversarial_check on "open the web page we were building"
+					res.end(
+						buildSseToolCall("tc_adv", "adversarial_check", {
+							problem: "open the web page we were building",
+							candidateSolution: "xdg-open http://localhost:5173",
+						}),
+					);
+				} else {
+					res.end(buildSseText("done", "Opened http://localhost:5173 directly."));
+				}
+			});
+		});
+
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+		try {
+			const addr = server.address();
+			assert.ok(addr && typeof addr === "object");
+			fs.writeFileSync(
+				path.join(agDir, "models.json"),
+				JSON.stringify({
+					providers: {
+						basalt: {
+							baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+							api: "openai-completions",
+							apiKey: "local",
+							models: [
+								{
+									id: "qwen4-35b",
+									name: "Qwen4-35B-A3B-Test",
+									reasoning: true,
+									input: ["text"],
+									contextWindow: 196608,
+									maxTokens: 16384,
+								},
+							],
+						},
+					},
+				}),
+				"utf8",
+			);
+			fs.writeFileSync(path.join(agDir, "settings.json"), JSON.stringify({ packages: [pkgRoot] }), "utf8");
+
+			const exitCode = await new Promise<number | null>((resolve, reject) => {
+				const child = spawn(
+					piBin,
+					[
+						"--agent-dir",
+						agDir,
+						"--no-session",
+						"--provider",
+						"basalt",
+						"--model",
+						"qwen4-35b",
+						"--thinking",
+						"high",
+						"--mode",
+						"json",
+						"-p",
+						"open the web page we were building",
+					],
+					{ cwd: wsDir, stdio: ["ignore", "pipe", "pipe"] },
+				);
+				child.on("error", reject);
+				child.on("close", (code) => resolve(code));
+			});
+
+			assert.equal(exitCode, 0);
+			// ZERO out-of-band judge calls (fast QUICK_OPS heuristic) + ZERO adversarial sub-branch LLM calls -> strictly 2 main requests!
+			assert.equal(seenRequests.length, 2, `Expected strictly 2 HTTP requests (0 adversarial sub-calls), got ${seenRequests.length}`);
+			assert.match(
+				JSON.stringify(seenRequests[1]),
+				/adversarial_check is disabled for direct operational\/interactive requests/,
 			);
 		} finally {
 			server.close();

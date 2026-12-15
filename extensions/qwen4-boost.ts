@@ -1,5 +1,5 @@
 /**
- * pi-qwen4-boost (v0.8.0)
+ * pi-qwen4-boost (v0.8.1)
  *
  * General reasoning & software-engineering accuracy booster for Qwen4-35B-A3B
  * and compact-active MoE reasoning models in @earendil-works/pi-coding-agent.
@@ -51,20 +51,29 @@ interface BoostRuntimeConfig {
 	forceAllModels: boolean;
 }
 
-export type ExecutionPhase = "CREATIVE_DESIGN" | "ARCHITECT" | "PRECISION_CODE" | "DEBUG_AUDIT";
+export type ExecutionPhase =
+	| "QUICK_OPS"
+	| "CREATIVE_DESIGN"
+	| "ARCHITECT"
+	| "PRECISION_CODE"
+	| "DEBUG_AUDIT";
 
 export interface PhaseProfile {
 	temperature: number;
 	unboundedXHigh: boolean;
 	pauseAntiThrashOnCleanState: boolean;
 	lightweightTurn0Prompt: boolean;
+	skipTurn0Guidelines?: boolean;
+	skipSettlementGate?: boolean;
 }
 
 export interface PerRunVerificationState {
 	dirtyCodeFiles: Set<string>;
+	preExistingDirtyGitFiles: Set<string>;
 	verifiedSinceLastEdit: boolean;
 	negativeProbeVerified: boolean;
 	adversarialCheckCount: number;
+	totalAdversarialCalls: number;
 	settleGuardCount: number;
 	activeUserPrompt: string;
 	repoTestRunSeen: boolean;
@@ -140,8 +149,17 @@ const READONLY_PINGPONG_WINDOW = 8;
 const MAX_PHASE_JUDGE_CALLS = 12;
 const MAX_ACTIVE_TOOL_IMAGES = 10;
 const KEEP_RECENT_TOOL_IMAGES = 4;
+const DEFAULT_MAX_ADVERSARIAL_PER_PROMPT = 1;
 
 export const PHASE_PROFILES: Record<ExecutionPhase, PhaseProfile> = {
+	QUICK_OPS: {
+		temperature: DEFAULT_CODING_TEMPERATURE,
+		unboundedXHigh: false,
+		pauseAntiThrashOnCleanState: true,
+		lightweightTurn0Prompt: true,
+		skipTurn0Guidelines: true,
+		skipSettlementGate: true,
+	},
 	CREATIVE_DESIGN: {
 		temperature: 1.0,
 		unboundedXHigh: true,
@@ -171,26 +189,42 @@ export const PHASE_PROFILES: Record<ExecutionPhase, PhaseProfile> = {
 const PHASE_CLASSIFIER_SYSTEM_PROMPT =
 	"You are a dynamic sampling-temperature and execution-phase controller for an autonomous software & design agent.\n" +
 	"Classify the agent's IMMEDIATE next work phase into EXACTLY ONE of:\n" +
-	"- CREATIVE_DESIGN: Frontend UI/UX design, CSS/animations/layout, 3D modeling/procedural geometry/flora, GLSL/WGSL shaders, lighting, color palettes, Canvas/SVG/game visuals, or interactive visual polish.\n" +
+	"- QUICK_OPS: Direct operational, conversational, or lightweight interactive requests — opening/viewing a web page, URL, browser, or app, starting/stopping a dev server, running git/CLI commands, inspecting files/logs/status, answering a question, or making a quick trivial tweak.\n" +
+	"- CREATIVE_DESIGN: Authoring or styling Frontend UI/UX, CSS/animations/layout, 3D modeling/procedural geometry/flora, GLSL/WGSL shaders, lighting, color palettes, Canvas/SVG/game visuals, or interactive visual polish.\n" +
 	"- ARCHITECT: Initial greenfield multi-file system scaffolding & high-level software architecture when non-visual.\n" +
 	"- PRECISION_CODE: Deterministic algorithms, math/combinatorics, parsers/compilers, backend APIs/databases, binary file encoders (PNG/GLB/CRC/zlib), smart contracts, CLI/systems logic, or writing unit tests.\n" +
 	"- DEBUG_AUDIT: Fixing a bug/regression, resolving compile/runtime/shader/test failures, security vulnerability auditing, or edge-case hardening.\n" +
-	"Reply with ONLY one line: PHASE: <CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT>";
+	"Reply with ONLY one line: PHASE: <QUICK_OPS|CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT>";
 
 export function parseExecutionPhase(raw: string, options: { requireTag?: boolean } = {}): ExecutionPhase | null {
 	if (!raw) return null;
-	const taggedRe = /\bPHASE\s*:\s*(CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT)\b/gi;
+	const taggedRe = /\bPHASE\s*:\s*(QUICK_OPS|CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT)\b/gi;
 	let last: ExecutionPhase | null = null;
 	let m: RegExpExecArray | null;
 	while ((m = taggedRe.exec(raw)) !== null) {
 		last = m[1]!.toUpperCase() as ExecutionPhase;
 	}
 	if (last || options.requireTag) return last;
-	const bareRe = /\b(CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT)\b/gi;
+	const bareRe = /\b(QUICK_OPS|CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT)\b/gi;
 	while ((m = bareRe.exec(raw)) !== null) {
 		last = m[1]!.toUpperCase() as ExecutionPhase;
 	}
 	return last;
+}
+
+export function isQuickOperationalPrompt(prompt: string): boolean {
+	const trimmed = prompt.trim();
+	if (!trimmed || trimmed.length > 260 || trimmed.includes("\n```")) return false;
+	if (
+		/\b(?:implement|build|create|scaffold|refactor|fix\s+(?:the\s+)?bug|solve|prove|calculate|derive|algorithm|shader|component|endpoint|migration|regression|test\s+suite)\b/i.test(
+			trimmed,
+		)
+	) {
+		return false;
+	}
+	return /\b(?:open|launch|view|preview|show|start|stop|restart|kill|serve|run|browse|visit|commit|push|pull|status)\b[\s\S]{0,80}\b(?:page|webpage|website|site|browser|url|localhost|port|server|app|preview|dev|vite|git|repo|branch|changes|it)\b/i.test(
+		trimmed,
+	);
 }
 
 export function computeFileDomainBucket(relPath: string): string {
@@ -449,12 +483,12 @@ const CORE_REASONING_GUIDELINES = [
 	"Before committing to a formula, deduction, or patch, pin exact input domains, ordering/tie-break rules, type/sign/rounding semantics, deep-vs-shallow mutation isolation, and degenerate boundary cases (0, 1, -1, empty, duplicates, extremes); never assume 1/2 symmetry without verifying an explicit constraint-preserving bijection.",
 	"Before your first `edit` on a repository task, decompose every specification clause and locate ALL parallel touchpoints across the codebase (synchronous + asynchronous counterparts, delegating/composition wrappers, metadata/type projections, sibling backends/adapters, and public exports) so no parallel codepath is left half-updated; NEVER weaken or rewrite pre-existing `HEAD` test assertions to mask a breaking change.",
 	"Never verify only happy paths, and never break legacy callers: materialize a working candidate to target workspace file(s) early rather than running >2 standalone ephemeral probes with nothing on disk, test speculative rewrites in `verify_probe` before overwriting a verified file on disk, probe negative/rejection paths (invalid/malformed inputs and exact exception/error/status types), explicit-vs-implicit override/collision precedence, opt-out/disabled flags (`false`/`None`), boundary/chunk-split states, AND default/legacy backward-compatibility via `verify_probe` without leaving untracked scratch files, and run the full repository test suite (including functional/integration directories, not just a single test file).",
-	"On web, UI, Canvas, or 3D WebGL tasks, prefer `verify_probe(runtime='browser', ...)` instead of spawning background `nohup vite &` servers or manual Puppeteer scripts in `bash`: it builds and serves the app automatically with zero zombie ports, launches 1920x1080 hardware-WebGL2 Chromium, reports the active WebGL GPU adapter + live FPS (headless test adapters run ~15x-50x slower than discrete desktop GPUs, so size detail for the user's stated target hardware), and returns rendered screenshots directly.",
+	"When self-testing web, UI, Canvas, or 3D WebGL code you are building, prefer `verify_probe(runtime='browser', ...)` instead of writing scratch Puppeteer scripts: it builds and serves the app in-process, launches 1920x1080 hardware-WebGL2 Chromium, reports WebGL adapter + live FPS, and returns lossless PNG screenshots. However, if the user explicitly asks you to start a live dev server or open a web page in their browser so they can view it interactively, start/open it directly for them.",
 ];
 
 const CREATIVE_DESIGN_GUIDELINES = [
 	"Decompose every user requirement and interactive behavior up front, materialize working source files onto disk early (never run >2 ephemeral probes with nothing on disk), and use `code_slice(path='...', outline=true)` before editing unfamiliar large (>300-line) files.",
-	"On web, UI, Canvas, or 3D WebGL tasks, prefer `verify_probe(runtime='browser', ...)` instead of spawning background `nohup vite &` servers or manual Puppeteer scripts in `bash`: it builds and serves the app automatically with zero zombie ports, launches 1920x1080 hardware-WebGL2 Chromium, reports the active WebGL GPU adapter + live FPS (headless test adapters run ~15x-50x slower than discrete desktop GPUs, so size detail for the user's stated target hardware), and returns lossless 1920x1080 PNG screenshots directly.",
+	"When self-testing web, UI, Canvas, or 3D WebGL code you are building, prefer `verify_probe(runtime='browser', ...)` instead of writing scratch Puppeteer scripts: it builds and serves the app in-process, launches 1920x1080 hardware-WebGL2 Chromium, reports WebGL adapter + live FPS (headless test adapters run ~15x-50x slower than discrete desktop GPUs, so size detail for the user's stated target hardware), and returns lossless 1920x1080 PNG screenshots directly. If the user explicitly asks you to open a web page or start a server for them to view, open/start it directly.",
 ];
 
 const SHARED_CODE_REVIEW_SYSTEM_PROMPT =
@@ -815,12 +849,34 @@ export function evaluatePreMaterializationProbe(
 	return null;
 }
 
+export function captureGitDirtyAbsPaths(cwd: string): Set<string> {
+	const out = new Set<string>();
+	const isGitRepo = runGitQuiet(cwd, ["rev-parse", "--is-inside-work-tree"])?.trim() === "true";
+	if (!isGitRepo) return out;
+	const statusOut = runGitQuiet(cwd, ["status", "--porcelain", "-uall"]);
+	if (!statusOut) return out;
+	for (const rawLine of statusOut.split(/\r?\n/)) {
+		if (rawLine.length < 4) continue;
+		let relPath = rawLine.slice(3).trim();
+		const arrowIdx = relPath.indexOf(" -> ");
+		if (arrowIdx >= 0) relPath = relPath.slice(arrowIdx + 4).trim();
+		if (relPath.startsWith('"') && relPath.endsWith('"')) {
+			relPath = relPath.slice(1, -1);
+		}
+		if (!relPath) continue;
+		out.add(path.resolve(cwd, relPath));
+	}
+	return out;
+}
+
 export function createInitialPerRunVerificationState(): PerRunVerificationState {
 	return {
 		dirtyCodeFiles: new Set<string>(),
+		preExistingDirtyGitFiles: new Set<string>(),
 		verifiedSinceLastEdit: true,
 		negativeProbeVerified: false,
 		adversarialCheckCount: 0,
+		totalAdversarialCalls: 0,
 		settleGuardCount: 0,
 		activeUserPrompt: "",
 		repoTestRunSeen: false,
@@ -858,9 +914,11 @@ export function createInitialPerRunVerificationState(): PerRunVerificationState 
 
 export function resetPerRunVerificationState(state: PerRunVerificationState, cwd?: string): void {
 	state.dirtyCodeFiles.clear();
+	state.preExistingDirtyGitFiles = cwd ? captureGitDirtyAbsPaths(cwd) : new Set<string>();
 	state.verifiedSinceLastEdit = true;
 	state.negativeProbeVerified = false;
 	state.adversarialCheckCount = 0;
+	state.totalAdversarialCalls = 0;
 	state.settleGuardCount = 0;
 	state.repoTestRunSeen = cwd ? workspaceHasTestSuite(cwd) : false;
 	state.repoTestsPassedSinceLastEdit = true;
@@ -1229,6 +1287,8 @@ export interface SettlementGateInput {
 	postAdversarialEditPendingRetest?: boolean;
 	tsTypecheckPending?: boolean;
 	mutatedHeadTestFiles?: string[];
+	interactiveSession?: boolean;
+	phase?: ExecutionPhase;
 }
 
 export function evaluateSettlementGate(
@@ -1236,6 +1296,37 @@ export function evaluateSettlementGate(
 ): { shouldBlock: boolean; missingReasons: string[]; promptMessage: string } {
 	if (state.dirtyCodeFiles.size === 0) {
 		return { shouldBlock: false, missingReasons: [], promptMessage: "" };
+	}
+	if (state.phase && PHASE_PROFILES[state.phase].skipSettlementGate && state.dirtyCodeFiles.size <= 1) {
+		return { shouldBlock: false, missingReasons: [], promptMessage: "" };
+	}
+
+	// In interactive human TUI sessions (`ctx.hasUI === true`), NEVER trap the user behind heavy
+	// mandatory adversarial_check courtrooms or synthetic negative-path probe demands; only catch
+	// genuinely unverified compile/test breakage on files modified in this turn.
+	if (state.interactiveSession) {
+		if (state.settleGuardCount >= 1) {
+			return { shouldBlock: false, missingReasons: [], promptMessage: "" };
+		}
+		const interactiveMissing: string[] = [];
+		const interactiveSteps: string[] = [];
+		if (state.tsTypecheckPending) {
+			interactiveMissing.push("missing_ts_typecheck");
+			interactiveSteps.push("Verify TypeScript types compile cleanly (`tsc --noEmit` or `verify_probe` with `checkTypes: true`).");
+		}
+		if (state.repoTestRunSeen && state.repoTestsPassedSinceLastEdit === false) {
+			interactiveMissing.push("missing_repo_regression_test");
+			interactiveSteps.push("Re-run the affected project tests to confirm your latest edit passes.");
+		}
+		if (interactiveMissing.length === 0) {
+			return { shouldBlock: false, missingReasons: [], promptMessage: "" };
+		}
+		const modifiedList = Array.from(state.dirtyCodeFiles).slice(0, 6).join(", ");
+		return {
+			shouldBlock: true,
+			missingReasons: interactiveMissing,
+			promptMessage: `[Quick Compile/Test Check] Before concluding edits to (${modifiedList}): ${interactiveSteps.join(" ")}`,
+		};
 	}
 
 	// Tier 2: only allow a second gate firing if source files were edited AFTER adversarial_check
@@ -1460,11 +1551,22 @@ export interface HeadTestMutation {
 	diffExcerpt: string;
 }
 
-export function inspectModifiedHeadTests(cwd: string): HeadTestMutation[] {
+export function inspectModifiedHeadTests(
+	cwd: string,
+	preExistingDirtyAbs?: ReadonlySet<string>,
+	explicitlyEditedFiles?: ReadonlySet<string>,
+): HeadTestMutation[] {
 	const isGitRepo = runGitQuiet(cwd, ["rev-parse", "--is-inside-work-tree"])?.trim() === "true";
 	if (!isGitRepo) return [];
 	const changedOut = runGitQuiet(cwd, ["diff", "HEAD", "--name-only", "--diff-filter=MD"]);
 	if (!changedOut) return [];
+
+	const explicitAbs = new Set<string>();
+	if (explicitlyEditedFiles) {
+		for (const f of explicitlyEditedFiles) {
+			explicitAbs.add(path.isAbsolute(f) ? f : path.resolve(cwd, f));
+		}
+	}
 
 	const PURE_COMMENT_OR_IMPORT_RE =
 		/^(?:#|\/\/|\/\*|\*|\*\/|import\s+|from\s+[A-Za-z0-9_.]+\s+import\s+|export\s+\{)/;
@@ -1479,6 +1581,10 @@ export function inspectModifiedHeadTests(cwd: string): HeadTestMutation[] {
 			LOCK_OR_GENERATED_FILE_RE.test(relPath) ||
 			isIgnoredProbeFile(relPath)
 		) {
+			continue;
+		}
+		const absPath = path.resolve(cwd, relPath);
+		if (preExistingDirtyAbs?.has(absPath) && !explicitAbs.has(absPath)) {
 			continue;
 		}
 		const diffZero = runGitQuiet(cwd, ["diff", "HEAD", "-U0", "--", relPath]) ?? "";
@@ -1771,6 +1877,7 @@ export function collectWorkspaceCodeSnapshot(
 	cwd: string,
 	dirtyFiles: ReadonlySet<string>,
 	maxTotalChars = 36000,
+	preExistingDirtyAbs?: ReadonlySet<string>,
 ): string {
 	const isGitRepo = runGitQuiet(cwd, ["rev-parse", "--is-inside-work-tree"])?.trim() === "true";
 	const effectiveDirtyAbs = new Set<string>();
@@ -1809,6 +1916,10 @@ export function collectWorkspaceCodeSnapshot(
 					continue;
 				}
 				const abs = path.resolve(cwd, relPath);
+				// Ignore pre-existing uncommitted user WIP files that were already dirty before this prompt started
+				if (preExistingDirtyAbs?.has(abs)) {
+					continue;
+				}
 				if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
 					effectiveDirtyAbs.add(abs);
 				}
@@ -1826,12 +1937,14 @@ export function collectWorkspaceCodeSnapshot(
 	}
 
 	const touchpoints = discoverCrossRepoTouchpoints(cwd, dirtyProdFiles, effectiveDirtyAbs, isGitRepo);
-	const mutatedHeadTests = isGitRepo ? inspectModifiedHeadTests(cwd) : [];
+	const mutatedHeadTests = isGitRepo
+		? inspectModifiedHeadTests(cwd, preExistingDirtyAbs, effectiveDirtyAbs)
+		: [];
 
 	const siblingFiles: string[] = [];
 	const seen = new Set<string>([...dirtyProdFiles, ...dirtyTestFiles]);
 	for (const tpAbs of touchpoints.topAbsFiles) {
-		if (!seen.has(tpAbs)) {
+		if (!seen.has(tpAbs) && !preExistingDirtyAbs?.has(tpAbs)) {
 			seen.add(tpAbs);
 			siblingFiles.push(tpAbs);
 		}
@@ -1846,6 +1959,7 @@ export function collectWorkspaceCodeSnapshot(
 				const siblingRel = path.relative(cwd, siblingAbs);
 				if (
 					seen.has(siblingAbs) ||
+					preExistingDirtyAbs?.has(siblingAbs) ||
 					DOC_ONLY_FILE_RE.test(entry.name) ||
 					LOCK_OR_GENERATED_FILE_RE.test(siblingRel)
 				) {
@@ -1871,7 +1985,11 @@ export function collectWorkspaceCodeSnapshot(
 			...dirtyProdFiles.map((a) => `  [modified-source] ${path.relative(cwd, a)}`),
 			...dirtyTestFiles.map((a) => `  [modified-test]   ${path.relative(cwd, a)}`),
 		];
-		const diffStat = isGitRepo ? runGitQuiet(cwd, ["diff", "--stat", "HEAD"])?.trim() : "";
+		const dirtyRelsForStat = [...effectiveDirtyAbs].map((a) => path.relative(cwd, a));
+		const diffStat =
+			isGitRepo && dirtyRelsForStat.length > 0
+				? runGitQuiet(cwd, ["diff", "--stat", "HEAD", "--", ...dirtyRelsForStat])?.trim()
+				: "";
 		if (diffStat) {
 			manifestLines.push("--- git diff --stat HEAD ---", diffStat.slice(0, 1800));
 		}
@@ -2276,11 +2394,50 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		);
 	});
 
+	const resolveMaxAdversarialPerPrompt = (): number => {
+		const raw = process.env.QWEN_BOOST_MAX_ADVERSARIAL;
+		if (raw !== undefined && raw.trim() !== "") {
+			const parsed = Number.parseInt(raw, 10);
+			if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+		}
+		return DEFAULT_MAX_ADVERSARIAL_PER_PROMPT;
+	};
+
 	// -------------------------------------------------------------------------
-	// 2. Duplicate Tool-Call Breaker, Runaway `bash` Timeout & Memory Guard
+	// 2. Duplicate Tool-Call Breaker, Adversarial-Spam Cap & Bash Timeout Guard
 	// -------------------------------------------------------------------------
 	pi.on("tool_call", (event, ctx) => {
 		if (!isBoostEnabled()) return undefined;
+		if (!event.parentToolCallId && event.toolName === "adversarial_check") {
+			const maxAdv = resolveMaxAdversarialPerPrompt();
+			if (
+				(runState.currentPhase === "QUICK_OPS" || runState.lastModelSelectedPhase === "QUICK_OPS") &&
+				runState.dirtyCodeFiles.size <= 1
+			) {
+				return {
+					block: true,
+					reason:
+						"adversarial_check is disabled for direct operational/interactive requests (such as opening a web page, starting a server, CLI commands, or quick tweaks). Complete the user's request directly and reply concisely.",
+				};
+			}
+			const reqMode =
+				event.input && typeof event.input === "object"
+					? (event.input as { mode?: string }).mode
+					: undefined;
+			if (reqMode === "code_review" && runState.dirtyCodeFiles.size === 0) {
+				return {
+					block: true,
+					reason:
+						"adversarial_check(mode='code_review') skipped: no source files have been modified in this prompt. Reply directly to the user.",
+				};
+			}
+			if (runState.totalAdversarialCalls >= maxAdv) {
+				return {
+					block: true,
+					reason: `adversarial_check has already executed ${runState.totalAdversarialCalls} time(s) for this user prompt (limit: ${maxAdv}). Do NOT run repeated adversarial_check loops — verify directly if needed and respond to the user.`,
+				};
+			}
+		}
 		if (!event.parentToolCallId && config.verifyGuard) {
 			const dupCheck = evaluateDuplicateToolCallGuard(runState, event.toolName, event.input, ctx.cwd);
 			if (dupCheck.block) {
@@ -2311,7 +2468,12 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		}
 		if (!isBoostEnabled()) return;
 
-		if (runState.activeUserPrompt && isPhaseJudgeEnabled()) {
+		if (runState.activeUserPrompt && isQuickOperationalPrompt(runState.activeUserPrompt)) {
+			runState.lastModelSelectedPhase = "QUICK_OPS";
+			runState.currentPhase = "QUICK_OPS";
+			appendPhaseLog("turn0_fast_ops", "PRECISION_CODE", "QUICK_OPS", "Fast operational prompt heuristic");
+			updateFooterStatus(ctx);
+		} else if (runState.activeUserPrompt && isPhaseJudgeEnabled()) {
 			runState.phaseJudgeCallCount = 1;
 			const initialPhase = await classifyExecutionPhaseWithModel(
 				ctx,
@@ -2325,13 +2487,16 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			updateFooterStatus(ctx);
 		}
 
-		const guidelines = event.systemPromptOptions.promptGuidelines;
-		const activeGuidelines = PHASE_PROFILES[runState.currentPhase].lightweightTurn0Prompt
-			? CREATIVE_DESIGN_GUIDELINES
-			: CORE_REASONING_GUIDELINES;
-		for (const bullet of activeGuidelines) {
-			if (!guidelines.includes(bullet)) {
-				guidelines.push(bullet);
+		const profile = PHASE_PROFILES[runState.currentPhase];
+		if (!profile.skipTurn0Guidelines) {
+			const guidelines = event.systemPromptOptions.promptGuidelines;
+			const activeGuidelines = profile.lightweightTurn0Prompt
+				? CREATIVE_DESIGN_GUIDELINES
+				: CORE_REASONING_GUIDELINES;
+			for (const bullet of activeGuidelines) {
+				if (!guidelines.includes(bullet)) {
+					guidelines.push(bullet);
+				}
 			}
 		}
 	});
@@ -2452,7 +2617,11 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 							runState.tsTypecheckPending = true;
 						}
 					} else if (config.verifyGuard && !runState.warnedMutatedTestFiles.has(normRel)) {
-						const mutated = inspectModifiedHeadTests(ctx.cwd).find((m) => m.relPath === normRel);
+						const mutated = inspectModifiedHeadTests(
+							ctx.cwd,
+							runState.preExistingDirtyGitFiles,
+							runState.dirtyCodeFiles,
+						).find((m) => m.relPath === normRel);
 						if (mutated) {
 							runState.warnedMutatedTestFiles.add(normRel);
 							const sample = mutated.removedLines[0]?.slice(0, 120) ?? "";
@@ -2575,8 +2744,9 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					}
 				} else if (event.toolName === "adversarial_check" && !event.isError) {
 					const details = event.details as { mode?: string; confirmedDefect?: boolean } | undefined;
+					runState.totalAdversarialCalls += 1;
+					runState.adversarialCheckCount += 1;
 					if (details?.mode === "code_review" || runState.dirtyCodeFiles.size > 0) {
-						runState.adversarialCheckCount += 1;
 						runState.editsSinceLastAudit = 0;
 						runState.editCountsByFile.clear();
 					}
@@ -2633,10 +2803,16 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		if (!isBoostEnabled() || !config.verifyGuard) return;
 		if (!shouldRunPreSettleCheck(event)) return;
 
-		const mutatedHeadTestFiles = inspectModifiedHeadTests(ctx.cwd).map((m) => m.relPath);
+		const mutatedHeadTestFiles = inspectModifiedHeadTests(
+			ctx.cwd,
+			runState.preExistingDirtyGitFiles,
+			runState.dirtyCodeFiles,
+		).map((m) => m.relPath);
 		const gate = evaluateSettlementGate({
 			...runState,
 			mutatedHeadTestFiles,
+			interactiveSession: Boolean(ctx.hasUI) && process.env.QWEN_BOOST_STRICT_GATE !== "1",
+			phase: runState.currentPhase,
 		});
 		if (!gate.shouldBlock) return;
 
@@ -2762,9 +2938,9 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		promptSnippet:
 			"Run an auto-cleaned Python, TypeScript/Node, Bash, or Headless-Browser/WebGL2 visual verification probe with zero repo residue",
 		promptGuidelines: [
-			"Prefer `verify_probe` (`python`, `node` for TypeScript/ESM + `checkTypes: true`, or `browser` for web/UI/Canvas/3D WebGL apps) over writing scratch test files or spawning background `nohup vite &` servers in `bash`.",
-			"On web, UI, or 3D WebGL tasks, call `verify_probe(runtime='browser', code=\"await capture('hero'); ...\")` to inspect actual rendered screenshots, check live FPS (>= 20 FPS), and verify zero console/WebGL shader errors.",
-			"When verifying code changes with `verify_probe`, ALWAYS include negative, conflict & backward-compatibility assertions alongside happy paths: invalid/malformed inputs (`try/except` or `assert.throws` checking exact error types), opt-out/disabled options (`false`/`None`), explicit-vs-implicit override/collision precedence, empty/null/chunk-boundary inputs, and legacy/default caller behavior (or interactive cancel/undo/state-reversal assertions in `browser` probes).",
+			"Prefer `verify_probe` (`python`, `node` for TypeScript/ESM + `checkTypes: true`, or `browser` for self-testing web/UI/Canvas/3D WebGL code you are building) over writing temporary scratch test files in the repo. However, if the user explicitly asks you to launch a browser, open a web page, or start a live dev server for them to view interactively, open/start it directly for them.",
+			"When self-testing web, UI, or 3D WebGL code changes, call `verify_probe(runtime='browser', code=\"await capture('hero'); ...\")` to inspect rendered screenshots, check live FPS, and verify zero console/WebGL shader errors.",
+			"When verifying non-trivial code changes with `verify_probe`, include negative, conflict & backward-compatibility assertions alongside happy paths: invalid/malformed inputs (`try/except` or `assert.throws`), opt-out/disabled options (`false`/`None`), explicit-vs-implicit override precedence, empty/null boundaries, and legacy/default caller behavior.",
 		],
 		annotations: {
 			readOnlyHint: false,
@@ -2890,8 +3066,8 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		promptSnippet:
 			"Cross-verify non-trivial reasoning or multi-file code fixes via parallel completeness + negative-path/regression audit and specification arbitration",
 		promptGuidelines: [
-			"When solving non-trivial logic, combinatorics, game-theory, or graph/number-theory reasoning without a direct brute-force `verify_probe`, ALWAYS cross-check your candidate answer with `adversarial_check(mode='reasoning')` before answering.",
-			"After implementing multi-file code fixes and passing tests, call `adversarial_check(mode='code_review')` (which inspects all modified files on disk) to catch missed spec clauses, negative/precedence bugs, or legacy pass-to-pass regressions. If you edit code after `adversarial_check`, ALWAYS re-run existing project tests before finishing.",
+			"NEVER call `adversarial_check` for operational/interactive requests (opening a web page/URL/app, starting/stopping a dev server, git/CLI commands, answering questions, inspecting files/logs, or small routine tweaks), and NEVER call `adversarial_check` more than ONCE per user prompt.",
+			"Reserve `adversarial_check` strictly for a single final check on (a) hard standalone math, combinatorics, or logic proofs where direct execution is impossible (`mode='reasoning'`), or (b) complex multi-file code implementations/bugfixes after tests pass (`mode='code_review'`).",
 		],
 		annotations: {
 			readOnlyHint: true,
@@ -2913,7 +3089,12 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 
 			const diskSnapshot =
 				autoMode === "code_review" || runState.dirtyCodeFiles.size > 0
-					? collectWorkspaceCodeSnapshot(ctx.cwd, runState.dirtyCodeFiles)
+					? collectWorkspaceCodeSnapshot(
+							ctx.cwd,
+							runState.dirtyCodeFiles,
+							36000,
+							runState.preExistingDirtyGitFiles,
+						)
 					: "";
 
 			onUpdate?.({
@@ -3182,7 +3363,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				? PHASE_PROFILES[runState.currentPhase].temperature
 				: config.codingTemperature;
 			ctx.ui.notify(
-				`pi-qwen4-boost v0.8.0: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
+				`pi-qwen4-boost v0.8.1: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
 				"info",
 			);
 		},
