@@ -5,7 +5,8 @@ __pycache__/
 *.log
 .DS_Store
 .pi_verify_probe_*
-benchmarks/*results.json
+benchmarks/*results*.json
+benchmarks/visual_captures*/
 benchmarks/.swe_venv/
 benchmarks/.swe_repo_cache/
 benchmarks/.deep_swe_repo/

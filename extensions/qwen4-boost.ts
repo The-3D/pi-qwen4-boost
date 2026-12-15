@@ -1,14 +1,17 @@
 /**
- * pi-qwen4-boost (v0.6)
+ * pi-qwen4-boost (v0.8.0)
  *
  * General reasoning & software-engineering accuracy booster for Qwen4-35B-A3B
  * and compact-active MoE reasoning models in @earendil-works/pi-coding-agent.
  *
  * Capabilities:
- * 1. Reasoning Output-Budget & Coding Temperature Guard (`before_provider_request`):
- *    prevents `<think>` starvation/truncation caused by 16k default `maxTokens` and sets
- *    a low-variance `0.6` default coding temperature when unset while keeping the prompt
- *    prefix 100% cache-stable.
+ * 1. Model-Driven Dynamic Execution Phase & Temperature Controller (`before_agent_start` /
+ *    `before_provider_request` / `tool_result`): queries the active model out-of-band at Turn 0
+ *    and module-boundary shifts to select `CREATIVE_DESIGN` (`temp=1.0`, `49k` `max_tokens`,
+ *    anti-thrash paused on clean state), `ARCHITECT` (`temp=0.85`), `PRECISION_CODE` (`temp=0.6`,
+ *    `32k` iterative pacing), or `DEBUG_AUDIT` (`temp=0.5`, `0ms` automatic override on errors
+ *    with automatic recovery on clean probes), plus KV-prefix-cache-aligned watermark pruning
+ *    of older tool-result screenshots (`MAX_ACTIVE_TOOL_IMAGES = 10 -> 4`).
  * 2. Runaway `bash` Timeout & Child-Worker Memory Guard (`tool_call`): injects a
  *    safe per-command timeout (`90s` default, `180s` cap) so infinite loops cannot
  *    consume entire task budgets, and caps unscoped Jest/Vitest/thread pools (`--maxWorkers=2`)
@@ -34,6 +37,7 @@ import * as path from "node:path";
 import type { Api, AssistantMessage, Model, ThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { VisualCaptureImage } from "../src/browser-probe.ts";
 import { type ProbeRuntime, runEphemeralProbe, runProbeTypecheck } from "../src/probe-runner.ts";
 import { outlineFile, sliceSymbol, sliceSymbols } from "../src/slice-engine.ts";
 
@@ -45,6 +49,15 @@ interface BoostRuntimeConfig {
 	verifyGuard: boolean;
 	bashGuard: boolean;
 	forceAllModels: boolean;
+}
+
+export type ExecutionPhase = "CREATIVE_DESIGN" | "ARCHITECT" | "PRECISION_CODE" | "DEBUG_AUDIT";
+
+export interface PhaseProfile {
+	temperature: number;
+	unboundedXHigh: boolean;
+	pauseAntiThrashOnCleanState: boolean;
+	lightweightTurn0Prompt: boolean;
 }
 
 export interface PerRunVerificationState {
@@ -73,6 +86,17 @@ export interface PerRunVerificationState {
 	pendingPostCompactionSpecRestore: boolean;
 	preMaterializationProbeCount: number;
 	materializationWarningsShown: number;
+	browserProbeVerified: boolean;
+	latestVisualCaptures: VisualCaptureImage[];
+	latestBrowserTelemetry: string;
+	currentPhase: ExecutionPhase;
+	lastModelSelectedPhase: ExecutionPhase;
+	errorOverrideActive: boolean;
+	lastClassifiedDomainBucket: string;
+	domainBucketPhaseCache: Map<string, ExecutionPhase>;
+	pendingPhaseReevalReason: string;
+	phaseJudgeCallCount: number;
+	imagePruneWatermark: number;
 }
 
 export interface DuplicateCallGuardState {
@@ -113,6 +137,242 @@ const DEFAULT_CODING_TEMPERATURE = 0.6;
 const CONTEXT_HEADROOM_SAFETY_TOKENS = 2048;
 const MIN_HEADROOM_CLAMP_TOKENS = 8192;
 const READONLY_PINGPONG_WINDOW = 8;
+const MAX_PHASE_JUDGE_CALLS = 12;
+const MAX_ACTIVE_TOOL_IMAGES = 10;
+const KEEP_RECENT_TOOL_IMAGES = 4;
+
+export const PHASE_PROFILES: Record<ExecutionPhase, PhaseProfile> = {
+	CREATIVE_DESIGN: {
+		temperature: 1.0,
+		unboundedXHigh: true,
+		pauseAntiThrashOnCleanState: true,
+		lightweightTurn0Prompt: true,
+	},
+	ARCHITECT: {
+		temperature: 0.85,
+		unboundedXHigh: true,
+		pauseAntiThrashOnCleanState: true,
+		lightweightTurn0Prompt: true,
+	},
+	PRECISION_CODE: {
+		temperature: DEFAULT_CODING_TEMPERATURE,
+		unboundedXHigh: false,
+		pauseAntiThrashOnCleanState: false,
+		lightweightTurn0Prompt: false,
+	},
+	DEBUG_AUDIT: {
+		temperature: 0.5,
+		unboundedXHigh: false,
+		pauseAntiThrashOnCleanState: false,
+		lightweightTurn0Prompt: false,
+	},
+};
+
+const PHASE_CLASSIFIER_SYSTEM_PROMPT =
+	"You are a dynamic sampling-temperature and execution-phase controller for an autonomous software & design agent.\n" +
+	"Classify the agent's IMMEDIATE next work phase into EXACTLY ONE of:\n" +
+	"- CREATIVE_DESIGN: Frontend UI/UX design, CSS/animations/layout, 3D modeling/procedural geometry/flora, GLSL/WGSL shaders, lighting, color palettes, Canvas/SVG/game visuals, or interactive visual polish.\n" +
+	"- ARCHITECT: Initial greenfield multi-file system scaffolding & high-level software architecture when non-visual.\n" +
+	"- PRECISION_CODE: Deterministic algorithms, math/combinatorics, parsers/compilers, backend APIs/databases, binary file encoders (PNG/GLB/CRC/zlib), smart contracts, CLI/systems logic, or writing unit tests.\n" +
+	"- DEBUG_AUDIT: Fixing a bug/regression, resolving compile/runtime/shader/test failures, security vulnerability auditing, or edge-case hardening.\n" +
+	"Reply with ONLY one line: PHASE: <CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT>";
+
+export function parseExecutionPhase(raw: string, options: { requireTag?: boolean } = {}): ExecutionPhase | null {
+	if (!raw) return null;
+	const taggedRe = /\bPHASE\s*:\s*(CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT)\b/gi;
+	let last: ExecutionPhase | null = null;
+	let m: RegExpExecArray | null;
+	while ((m = taggedRe.exec(raw)) !== null) {
+		last = m[1]!.toUpperCase() as ExecutionPhase;
+	}
+	if (last || options.requireTag) return last;
+	const bareRe = /\b(CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT)\b/gi;
+	while ((m = bareRe.exec(raw)) !== null) {
+		last = m[1]!.toUpperCase() as ExecutionPhase;
+	}
+	return last;
+}
+
+export function computeFileDomainBucket(relPath: string): string {
+	const norm = relPath.replace(/\\/g, "/");
+	if (TEST_FILE_PATH_RE.test(norm)) return "test";
+	if (isFrontendOrGraphicsFilePath(norm)) return "visual_ext";
+	const parts = norm.split("/").filter(Boolean);
+	if (parts.length >= 2) {
+		return `dir:${parts.slice(0, 2).join("/").toLowerCase()}`;
+	}
+	return `root:${path.extname(norm).toLowerCase() || "file"}`;
+}
+
+export function pruneHistoricalToolImages(
+	payload: Record<string, unknown>,
+	state?: { imagePruneWatermark: number },
+	limits: { maxActive?: number; keepRecent?: number } = {},
+): boolean {
+	const messages = payload.messages;
+	if (!Array.isArray(messages) || messages.length === 0) return false;
+
+	const maxActive = limits.maxActive ?? MAX_ACTIVE_TOOL_IMAGES;
+	const keepRecent = limits.keepRecent ?? KEEP_RECENT_TOOL_IMAGES;
+
+	// Locate every message index + block index containing a TOOL-originated image (never user-uploaded prompt images)
+	const toolImageSlots: Array<{ msgIdx: number }> = [];
+
+	const isOpenAiToolImageUserMsg = (rec: Record<string, unknown>): boolean => {
+		if (rec.role !== "user" || !Array.isArray(rec.content) || rec.content.length < 2) return false;
+		const first = rec.content[0] as Record<string, unknown> | undefined;
+		return (
+			Boolean(first) &&
+			first?.type === "text" &&
+			typeof first.text === "string" &&
+			/^Attached image\(s\) from tool result/i.test(first.text.trim())
+		);
+	};
+
+	for (let mi = 0; mi < messages.length; mi++) {
+		const msg = messages[mi];
+		if (!msg || typeof msg !== "object") continue;
+		const rec = msg as Record<string, unknown>;
+
+		if (isOpenAiToolImageUserMsg(rec)) {
+			const content = rec.content as unknown[];
+			for (const blk of content) {
+				if (blk && typeof blk === "object" && (blk as Record<string, unknown>).type === "image_url") {
+					toolImageSlots.push({ msgIdx: mi });
+				}
+			}
+		} else if (
+			(rec.type === "function_call_output" || rec.type === "custom_tool_call_output") &&
+			Array.isArray(rec.output)
+		) {
+			for (const blk of rec.output as unknown[]) {
+				if (blk && typeof blk === "object" && (blk as Record<string, unknown>).type === "input_image") {
+					toolImageSlots.push({ msgIdx: mi });
+				}
+			}
+		} else if ((rec.role === "tool" || rec.role === "toolResult") && Array.isArray(rec.content)) {
+			for (const blk of rec.content as unknown[]) {
+				if (
+					blk &&
+					typeof blk === "object" &&
+					((blk as Record<string, unknown>).type === "image" ||
+						(blk as Record<string, unknown>).type === "image_url")
+				) {
+					toolImageSlots.push({ msgIdx: mi });
+				}
+			}
+		} else if (rec.role === "user" && Array.isArray(rec.content)) {
+			for (const blk of rec.content as unknown[]) {
+				if (!blk || typeof blk !== "object") continue;
+				const bRec = blk as Record<string, unknown>;
+				if (bRec.type === "tool_result" && Array.isArray(bRec.content)) {
+					for (const sub of bRec.content as unknown[]) {
+						if (sub && typeof sub === "object" && (sub as Record<string, unknown>).type === "image") {
+							toolImageSlots.push({ msgIdx: mi });
+						}
+					}
+				}
+			}
+		}
+	}
+
+	let watermark = state?.imagePruneWatermark ?? 0;
+	// Reset watermark if compaction shrank the message array below it
+	if (watermark > messages.length) {
+		watermark = 0;
+	}
+
+	const activeAfterWatermark = toolImageSlots.filter((s) => s.msgIdx >= watermark);
+	if (activeAfterWatermark.length > maxActive) {
+		const keepStartSlot = toolImageSlots[Math.max(0, toolImageSlots.length - keepRecent)];
+		if (keepStartSlot && keepStartSlot.msgIdx > watermark) {
+			watermark = keepStartSlot.msgIdx;
+		}
+	}
+	if (state) {
+		state.imagePruneWatermark = watermark;
+	}
+	if (watermark <= 0) return false;
+
+	const placeholderText = "[Earlier tool screenshot omitted to preserve context focus]";
+	let changed = false;
+	const nextMessages = messages.map((msg, mi) => {
+		if (mi >= watermark || !msg || typeof msg !== "object") return msg;
+		const rec = msg as Record<string, unknown>;
+
+		if (isOpenAiToolImageUserMsg(rec)) {
+			changed = true;
+			return {
+				...rec,
+				content: [{ type: "text", text: placeholderText }],
+			};
+		}
+		if (
+			(rec.type === "function_call_output" || rec.type === "custom_tool_call_output") &&
+			Array.isArray(rec.output) &&
+			(rec.output as unknown[]).some((b) => b && typeof b === "object" && (b as Record<string, unknown>).type === "input_image")
+		) {
+			changed = true;
+			const kept = (rec.output as unknown[]).filter(
+				(b) => !(b && typeof b === "object" && (b as Record<string, unknown>).type === "input_image"),
+			);
+			kept.push({ type: "input_text", text: placeholderText });
+			return { ...rec, output: kept };
+		}
+		if (
+			(rec.role === "tool" || rec.role === "toolResult") &&
+			Array.isArray(rec.content) &&
+			(rec.content as unknown[]).some(
+				(b) =>
+					b &&
+					typeof b === "object" &&
+					((b as Record<string, unknown>).type === "image" || (b as Record<string, unknown>).type === "image_url"),
+			)
+		) {
+			changed = true;
+			const kept = (rec.content as unknown[]).filter(
+				(b) =>
+					!(
+						b &&
+						typeof b === "object" &&
+						((b as Record<string, unknown>).type === "image" || (b as Record<string, unknown>).type === "image_url")
+					),
+			);
+			kept.push({ type: "text", text: placeholderText });
+			return { ...rec, content: kept };
+		}
+		if (rec.role === "user" && Array.isArray(rec.content)) {
+			let localMod = false;
+			const newContent = (rec.content as unknown[]).map((blk) => {
+				if (!blk || typeof blk !== "object") return blk;
+				const bRec = blk as Record<string, unknown>;
+				if (
+					bRec.type === "tool_result" &&
+					Array.isArray(bRec.content) &&
+					(bRec.content as unknown[]).some((s) => s && typeof s === "object" && (s as Record<string, unknown>).type === "image")
+				) {
+					localMod = true;
+					const kept = (bRec.content as unknown[]).filter(
+						(s) => !(s && typeof s === "object" && (s as Record<string, unknown>).type === "image"),
+					);
+					kept.push({ type: "text", text: placeholderText });
+					return { ...bRec, content: kept };
+				}
+				return blk;
+			});
+			if (localMod) {
+				changed = true;
+				return { ...rec, content: newContent };
+			}
+		}
+		return msg;
+	});
+
+	if (changed) {
+		payload.messages = nextMessages;
+	}
+	return changed;
+}
 
 export function countPayloadToolResults(payload: Record<string, unknown>): number {
 	const messages = payload.messages;
@@ -139,9 +399,16 @@ export function countPayloadToolResults(payload: Record<string, unknown>): numbe
 	return count;
 }
 
+const ESTIMATED_IMAGE_VISION_CHARS = 6800; // ~1,840 ViT tokens at 3.7 chars/token
+
 function measureStructuredChars(val: unknown, depth = 0): number {
 	if (depth > 8 || val === null || val === undefined) return 0;
-	if (typeof val === "string") return val.length;
+	if (typeof val === "string") {
+		if (val.length > 4096 && /^data:(?:image|video)\//i.test(val)) {
+			return ESTIMATED_IMAGE_VISION_CHARS;
+		}
+		return val.length;
+	}
 	if (typeof val === "number" || typeof val === "boolean") return 8;
 	if (Array.isArray(val)) {
 		let sum = 2;
@@ -151,8 +418,15 @@ function measureStructuredChars(val: unknown, depth = 0): number {
 		return sum;
 	}
 	if (typeof val === "object") {
+		const rec = val as Record<string, unknown>;
+		if (
+			(rec.type === "image" || rec.type === "image_url") &&
+			(typeof rec.data === "string" || typeof rec.image_url === "string" || typeof rec.image_url === "object")
+		) {
+			return ESTIMATED_IMAGE_VISION_CHARS;
+		}
 		let sum = 2;
-		for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+		for (const [k, v] of Object.entries(rec)) {
 			sum += k.length + measureStructuredChars(v, depth + 1) + 4;
 		}
 		return sum;
@@ -175,6 +449,12 @@ const CORE_REASONING_GUIDELINES = [
 	"Before committing to a formula, deduction, or patch, pin exact input domains, ordering/tie-break rules, type/sign/rounding semantics, deep-vs-shallow mutation isolation, and degenerate boundary cases (0, 1, -1, empty, duplicates, extremes); never assume 1/2 symmetry without verifying an explicit constraint-preserving bijection.",
 	"Before your first `edit` on a repository task, decompose every specification clause and locate ALL parallel touchpoints across the codebase (synchronous + asynchronous counterparts, delegating/composition wrappers, metadata/type projections, sibling backends/adapters, and public exports) so no parallel codepath is left half-updated; NEVER weaken or rewrite pre-existing `HEAD` test assertions to mask a breaking change.",
 	"Never verify only happy paths, and never break legacy callers: materialize a working candidate to target workspace file(s) early rather than running >2 standalone ephemeral probes with nothing on disk, test speculative rewrites in `verify_probe` before overwriting a verified file on disk, probe negative/rejection paths (invalid/malformed inputs and exact exception/error/status types), explicit-vs-implicit override/collision precedence, opt-out/disabled flags (`false`/`None`), boundary/chunk-split states, AND default/legacy backward-compatibility via `verify_probe` without leaving untracked scratch files, and run the full repository test suite (including functional/integration directories, not just a single test file).",
+	"On web, UI, Canvas, or 3D WebGL tasks, prefer `verify_probe(runtime='browser', ...)` instead of spawning background `nohup vite &` servers or manual Puppeteer scripts in `bash`: it builds and serves the app automatically with zero zombie ports, launches 1920x1080 hardware-WebGL2 Chromium, reports the active WebGL GPU adapter + live FPS (headless test adapters run ~15x-50x slower than discrete desktop GPUs, so size detail for the user's stated target hardware), and returns rendered screenshots directly.",
+];
+
+const CREATIVE_DESIGN_GUIDELINES = [
+	"Decompose every user requirement and interactive behavior up front, materialize working source files onto disk early (never run >2 ephemeral probes with nothing on disk), and use `code_slice(path='...', outline=true)` before editing unfamiliar large (>300-line) files.",
+	"On web, UI, Canvas, or 3D WebGL tasks, prefer `verify_probe(runtime='browser', ...)` instead of spawning background `nohup vite &` servers or manual Puppeteer scripts in `bash`: it builds and serves the app automatically with zero zombie ports, launches 1920x1080 hardware-WebGL2 Chromium, reports the active WebGL GPU adapter + live FPS (headless test adapters run ~15x-50x slower than discrete desktop GPUs, so size detail for the user's stated target hardware), and returns lossless 1920x1080 PNG screenshots directly.",
 ];
 
 const SHARED_CODE_REVIEW_SYSTEM_PROMPT =
@@ -224,13 +504,16 @@ const CODE_SLICE_PARAMS = Type.Object({
 });
 
 const VERIFY_PROBE_PARAMS = Type.Object({
-	runtime: Type.Union([Type.Literal("python"), Type.Literal("node"), Type.Literal("bash")], {
-		description:
-			"Execution runtime (`python`, `node` — supports native TypeScript `.ts`/`.tsx`, extensionless `./src/...` imports, and `tsconfig.json` `paths` — or `bash`).",
-	}),
+	runtime: Type.Union(
+		[Type.Literal("python"), Type.Literal("node"), Type.Literal("bash"), Type.Literal("browser")],
+		{
+			description:
+				"Execution runtime (`python`, `node` — native TypeScript `.ts`/`.tsx` + `tsconfig.json` `paths` — `bash`, or `browser` — auto-builds & serves web/UI/WebGL workspaces in-process, opens 1920x1080 hardware-WebGL2 Playwright Chromium with `{ page, context, url, capture, assert }`, reports WebGL adapter + live FPS & console/shader errors, and returns screenshots directly as multimodal images).",
+		},
+	),
 	code: Type.String({
 		description:
-			"Self-contained verification script. Runs against the workspace root and auto-cleans its ephemeral script file so zero untracked files remain in the repository.",
+			"Self-contained verification script (or async `{ page, url, capture, assert }` body when `runtime='browser'`; pass `await capture('label')` after UI interactions to inspect multiple visual states). Auto-cleans temporary files with zero repo residue.",
 	}),
 	timeoutMs: Type.Optional(
 		Type.Number({
@@ -304,9 +587,11 @@ export function computeTargetMaxTokens(
 		? inIterativeToolLoop
 			? 32768
 			: 49152
-		: effort === "high" || effort === "medium" || model?.reasoning
-			? 32768
-			: 16384;
+		: (effort === "high" || (!effort && model?.reasoning)) && options.unboundedXHigh
+			? 49152
+			: effort === "high" || effort === "medium" || model?.reasoning
+				? 32768
+				: 16384;
 	const contextWindow = model?.contextWindow ?? 131072;
 	const safeCeiling = Math.max(16384, Math.floor(contextWindow * 0.5));
 	return Math.min(desired, safeCeiling);
@@ -323,6 +608,15 @@ export function resolveDefaultCodingTemperature(): number {
 	return DEFAULT_CODING_TEMPERATURE;
 }
 
+export function hasExplicitCodingTemperatureEnv(): boolean {
+	const raw = process.env.QWEN_BOOST_TEMP;
+	if (raw !== undefined && raw.trim() !== "") {
+		const parsed = Number.parseFloat(raw);
+		return Number.isFinite(parsed) && parsed >= 0 && parsed <= 2;
+	}
+	return false;
+}
+
 export function applyProviderRequestGuards(
 	payload: Record<string, unknown>,
 	model: Model<Api> | undefined,
@@ -334,6 +628,8 @@ export function applyProviderRequestGuards(
 		forceAllModels?: boolean;
 		contextTokens?: number | null;
 		unboundedXHigh?: boolean;
+		phase?: ExecutionPhase;
+		pruneState?: { imagePruneWatermark: number };
 	} = {},
 ): Record<string, unknown> | undefined {
 	if (!shouldApplyTokenGuard(model, options.forceAllModels ?? false)) {
@@ -342,22 +638,32 @@ export function applyProviderRequestGuards(
 
 	let mutated = false;
 	const next: Record<string, unknown> = { ...payload };
+	const profile = options.phase ? PHASE_PROFILES[options.phase] : undefined;
+
+	const prunedImages = pruneHistoricalToolImages(next, options.pruneState);
+	if (prunedImages) {
+		mutated = true;
+	}
 
 	if (options.tokenGuard !== false) {
-		const toolResultCount = countPayloadToolResults(payload);
+		const toolResultCount = countPayloadToolResults(next);
 		let targetTokens = computeTargetMaxTokens(model, thinkingLevel, payload.reasoning_effort, {
 			toolResultCount,
-			unboundedXHigh: options.unboundedXHigh,
+			unboundedXHigh: options.unboundedXHigh ?? profile?.unboundedXHigh,
 		});
 
 		// Clamp output token budget to remaining context-window headroom so strict engines (e.g. Basalt/vLLM)
 		// never reject 75%-full sessions with HTTP 400 (`prompt + max_tokens > contextWindow`) and force
 		// premature context compaction while 20k-48k tokens of KV room still remain.
 		const contextWindow = model?.contextWindow ?? 0;
-		const estPromptTokens = Math.max(
-			typeof options.contextTokens === "number" && options.contextTokens > 0 ? options.contextTokens : 0,
-			estimatePayloadPromptTokens(payload),
-		);
+		const payloadEstTokens = estimatePayloadPromptTokens(next);
+		const hasActiveImagePruning = prunedImages || (options.pruneState?.imagePruneWatermark ?? 0) > 0;
+		const estPromptTokens = hasActiveImagePruning
+			? payloadEstTokens
+			: Math.max(
+					typeof options.contextTokens === "number" && options.contextTokens > 0 ? options.contextTokens : 0,
+					payloadEstTokens,
+				);
 		let headroomCap: number | undefined;
 		if (contextWindow > 0 && estPromptTokens > 0) {
 			const remainingRoom = contextWindow - estPromptTokens - CONTEXT_HEADROOM_SAFETY_TOKENS;
@@ -392,10 +698,15 @@ export function applyProviderRequestGuards(
 		}
 	}
 
-	// Set low-variance coding temperature on main agent turns when omitted, without ever
-	// overriding explicit temperatures (such as 0.0 / 0.1 / 0.15 in adversarial_check).
+	// Set phase-aware sampling temperature on main agent turns when omitted, without ever
+	// overriding explicit payload temperatures (such as 0.0 / 0.1 / 0.15 in adversarial_check)
+	// or an explicit user QWEN_BOOST_TEMP env pin.
 	if (options.tempGuard !== false && next.temperature === undefined) {
-		next.temperature = options.codingTemperature ?? DEFAULT_CODING_TEMPERATURE;
+		const targetTemp =
+			profile && !hasExplicitCodingTemperatureEnv()
+				? profile.temperature
+				: (options.codingTemperature ?? DEFAULT_CODING_TEMPERATURE);
+		next.temperature = targetTemp;
 		mutated = true;
 	}
 
@@ -461,7 +772,15 @@ export function evaluateEditThrash(
 	fileEditCount: number,
 	editsSinceLastAudit: number,
 	thrashWarningCount: number,
+	options: { phase?: ExecutionPhase; errorOverrideActive?: boolean } = {},
 ): string | null {
+	if (
+		options.phase &&
+		PHASE_PROFILES[options.phase].pauseAntiThrashOnCleanState &&
+		!options.errorOverrideActive
+	) {
+		return null;
+	}
 	if (thrashWarningCount >= 2) return null;
 	const hitTier1 = thrashWarningCount === 0 && (fileEditCount >= 9 || editsSinceLastAudit >= 18);
 	const hitTier2 = thrashWarningCount === 1 && (fileEditCount >= 18 || editsSinceLastAudit >= 32);
@@ -523,6 +842,17 @@ export function createInitialPerRunVerificationState(): PerRunVerificationState 
 		pendingPostCompactionSpecRestore: false,
 		preMaterializationProbeCount: 0,
 		materializationWarningsShown: 0,
+		browserProbeVerified: false,
+		latestVisualCaptures: [],
+		latestBrowserTelemetry: "",
+		currentPhase: "PRECISION_CODE",
+		lastModelSelectedPhase: "PRECISION_CODE",
+		errorOverrideActive: false,
+		lastClassifiedDomainBucket: "",
+		domainBucketPhaseCache: new Map<string, ExecutionPhase>(),
+		pendingPhaseReevalReason: "",
+		phaseJudgeCallCount: 0,
+		imagePruneWatermark: 0,
 	};
 }
 
@@ -551,6 +881,17 @@ export function resetPerRunVerificationState(state: PerRunVerificationState, cwd
 	state.pendingPostCompactionSpecRestore = false;
 	state.preMaterializationProbeCount = 0;
 	state.materializationWarningsShown = 0;
+	state.browserProbeVerified = false;
+	state.latestVisualCaptures = [];
+	state.latestBrowserTelemetry = "";
+	state.currentPhase = "PRECISION_CODE";
+	state.lastModelSelectedPhase = "PRECISION_CODE";
+	state.errorOverrideActive = false;
+	state.lastClassifiedDomainBucket = "";
+	state.domainBucketPhaseCache.clear();
+	state.pendingPhaseReevalReason = "";
+	state.phaseJudgeCallCount = 0;
+	state.imagePruneWatermark = 0;
 }
 
 export function shouldRunPreSettleCheck(event: {
@@ -728,7 +1069,7 @@ export function sanitizeBashToolInput(
 	input: { command: string; timeout?: number },
 	defaultTimeoutSec = DEFAULT_BASH_TIMEOUT_SEC,
 	maxTimeoutSec = MAX_BASH_TIMEOUT_SEC,
-): { timeoutAdjusted: boolean; jestWorkerCapped: boolean } {
+): { timeoutAdjusted: boolean; jestWorkerCapped: boolean; backgroundDaemonDetached: boolean } {
 	let timeoutAdjusted = false;
 	if (input.timeout === undefined || !Number.isFinite(input.timeout) || input.timeout <= 0) {
 		input.timeout = defaultTimeoutSec;
@@ -752,7 +1093,22 @@ export function sanitizeBashToolInput(
 		}
 	}
 
-	return { timeoutAdjusted, jestWorkerCapped };
+	let backgroundDaemonDetached = false;
+	if (typeof input.command === "string" && /&/.test(input.command)) {
+		// Prevent backgrounded dev/web servers (`npx vite preview &`, `python -m http.server &`, `npm run dev &`)
+		// from inheriting open stdout/stderr pipes that block child_process completion until the 90s timeout.
+		const bgServerRe =
+			/(\b(?:(?:npx|pnpm|yarn|bun)\s+vite|vite\s+(?:preview|dev)|npm\s+run\s+(?:dev|preview|start)|next\s+(?:dev|start)|uvicorn|gunicorn|python3?\s+-m\s+http\.server)\b[^;&|\n>]*?)\s+&(?![&>])/g;
+		const detached = input.command.replace(bgServerRe, (_full, cmdBody: string) => {
+			backgroundDaemonDetached = true;
+			return `${cmdBody} >/dev/null 2>&1 </dev/null &`;
+		});
+		if (backgroundDaemonDetached) {
+			input.command = detached;
+		}
+	}
+
+	return { timeoutAdjusted, jestWorkerCapped, backgroundDaemonDetached };
 }
 
 export function workspaceHasTestSuite(cwd: string): boolean {
@@ -774,12 +1130,25 @@ export function workspaceHasTestSuite(cwd: string): boolean {
 }
 
 function stripProbeComments(code: string, runtime: ProbeRuntime): string {
-	if (runtime === "node") {
+	if (runtime === "node" || runtime === "browser") {
 		return code
 			.replace(/\/\*[\s\S]*?\*\//g, "")
 			.replace(/(^|[^:])\/\/.*$/gm, "$1");
 	}
 	return code.replace(/#.*$/gm, "");
+}
+
+export function isFrontendOrGraphicsFilePath(filePath: string): boolean {
+	const norm = filePath.replace(/\\/g, "/");
+	if (/\.(?:css|scss|sass|less|html|htm|svg|glsl|vert|frag|wgsl|vue|svelte|jsx|tsx)$/i.test(norm)) {
+		return true;
+	}
+	if (!/\.(?:ts|mts|cts|js|mjs|cjs)$/i.test(norm)) {
+		return false;
+	}
+	return /(?:^|\/)(?:ui|components?|styles?|render|renderer|shaders?|scenes?|canvas|webgl|hud|panels?|toolbar)(?:\/|$)/i.test(
+		norm,
+	);
 }
 
 export function analyzeProbeNegativeCoverage(code: string, runtime: ProbeRuntime): ProbeNegativeCoverage {
@@ -795,7 +1164,7 @@ export function analyzeProbeNegativeCoverage(code: string, runtime: ProbeRuntime
 			? /\bpytest\.raises\b|\bassertRaises(?:Regex)?\b|\btry\s*:[\s\S]*?\bexcept\b|\.status_code\s*(?:==|!=|in)\s*(?:\[[^\]]*)?(?:4\d\d|5\d\d)\b/.test(
 					stripped,
 				)
-			: runtime === "node"
+			: runtime === "node" || runtime === "browser"
 				? /\bassert\.(?:throws|rejects)\b|\.(?:toThrow|toThrowError|rejects)\b|\btry\s*\{[\s\S]*?\bcatch\b|\.status(?:Code)?\s*(?:===?|!==?)\s*(?:4\d\d|5\d\d)\b/.test(
 						stripped,
 					)
@@ -851,6 +1220,7 @@ export interface SettlementGateInput {
 	dirtyCodeFiles: Set<string>;
 	verifiedSinceLastEdit: boolean;
 	negativeProbeVerified: boolean;
+	browserProbeVerified?: boolean;
 	adversarialCheckCount: number;
 	settleGuardCount: number;
 	repoTestRunSeen?: boolean;
@@ -899,11 +1269,17 @@ export function evaluateSettlementGate(
 		};
 	}
 
+	const nonTestDirtyFiles = Array.from(state.dirtyCodeFiles).filter((f) => !TEST_FILE_PATH_RE.test(f));
+	const allDirtyAreFrontendOrGraphics =
+		nonTestDirtyFiles.length > 0 && nonTestDirtyFiles.every((f) => isFrontendOrGraphicsFilePath(f));
+	const negativeSatisfied =
+		state.negativeProbeVerified || (Boolean(state.browserProbeVerified) && allDirtyAreFrontendOrGraphics);
+
 	const missingReasons: string[] = [];
 	if (!state.verifiedSinceLastEdit) {
 		missingReasons.push("unverified_latest_edit");
 	}
-	if (!state.negativeProbeVerified) {
+	if (!negativeSatisfied) {
 		missingReasons.push("missing_negative_probe");
 	}
 	if (state.adversarialCheckCount < 1) {
@@ -924,9 +1300,11 @@ export function evaluateSettlementGate(
 
 	const requiredSteps: string[] = [];
 
-	if (!state.negativeProbeVerified || !state.verifiedSinceLastEdit) {
+	if (!negativeSatisfied || !state.verifiedSinceLastEdit) {
 		requiredSteps.push(
-			"Run `verify_probe` testing NEGATIVE, REJECTION & CONFLICT (plus LEGACY-DEFAULT) cases — not just happy paths: invalid/malformed inputs (exact exception/error/status types), explicit-vs-implicit override/collision precedence, opt-out/disabled flags (`false`/`None`), empty/null/chunk-boundary inputs, and unchanged legacy behavior when new options/syntax are absent.",
+			allDirtyAreFrontendOrGraphics
+				? "Run `verify_probe(runtime='browser', ...)` (testing interactive UI/Canvas/WebGL states, cancel/undo/error-free rendering, and smooth FPS) or a negative-path `verify_probe` covering edge/disabled states."
+				: "Run `verify_probe` testing NEGATIVE, REJECTION & CONFLICT (plus LEGACY-DEFAULT) cases — not just happy paths: invalid/malformed inputs (exact exception/error/status types), explicit-vs-implicit override/collision precedence, opt-out/disabled flags (`false`/`None`), empty/null/chunk-boundary inputs, and unchanged legacy behavior when new options/syntax are absent.",
 		);
 	}
 	if (state.tsTypecheckPending) {
@@ -1611,6 +1989,10 @@ export function buildCodeReviewPrompts(
 	authoritativeSpec: string,
 	fullContextSection: string,
 	candidateSolution: string,
+	visualAuditContext?: {
+		telemetrySummary?: string;
+		imageCount?: number;
+	},
 ): {
 	sharedSystemPrompt: string;
 	sharedArtifactPrefix: string;
@@ -1618,12 +2000,27 @@ export function buildCodeReviewPrompts(
 	branch2User: string;
 	buildArbitratorUser: (branch1Text: string, branch2Text: string) => string;
 } {
+	const telemetryBlock = visualAuditContext?.telemetrySummary?.trim()
+		? `\n\nBrowser & Visual Runtime Telemetry:\n${visualAuditContext.telemetrySummary.trim()}`
+		: "";
+	const hasVisualImages = (visualAuditContext?.imageCount ?? 0) > 0;
+	const visualClauseBranch1 =
+		hasVisualImages || telemetryBlock
+			? `\n5. Visual & Interactive Specification Compliance: if Browser & Visual Runtime Telemetry or rendered screenshot(s) are attached, check ONLY for objective render/UI failures or missing specification features (blank/black/unrendered canvases, WebGL/shader/console/HTTP errors, geometry/water/camera clipping or polygon tearing, overlapping or inaccessible UI controls). Do NOT second-guess or override the author's subjective art direction, color palette, or aesthetic styling, and do NOT ask to reduce detail for headless test-adapter FPS when targeting discrete desktop GPU hardware.`
+			: "";
+	const visualClauseBranch2 =
+		hasVisualImages || telemetryBlock
+			? `\n6. Interactive UI, State-Reversal & Visual Lifecycle Edge Cases: verify from the code, telemetry, and any attached screenshot(s) that rapid slider/worker updates cancel stale jobs cleanly, undo/redo and mode-exit shortcuts (e.g. \`Escape\` leaving playtest/fullscreen modes) restore the full editor UI and exact prior state cleanly, ground/water/camera collision avoids clipping into surfaces, and GPU buffers/textures are disposed on regeneration.`
+			: "";
+	const antiHallucinationBranch1 = `STRICT ANTI-HALLUCINATION RULE: Do NOT invent style nits, subjective aesthetic preferences, or extra requirements not stated or implied by the specification and existing codebase contracts. Only output \`VERDICT: DEFECT_FOUND\` if you can cite an unimplemented specification clause, an untouched parallel codepath, an objective broken render/UI error, or construct a concrete input + line-level failure trace.`;
+	const arbitratorVisualRule = "";
+
 	// Keep `Candidate Solution` OUT of the shared prefix so Branch 1 (`completeness-verifier`)
 	// remains 100% unanchored to the agent's self-summary while Branch 1, Branch 2, and
 	// Arbitrator still share ~96% of prompt tokens (Problem + Workspace Files + Touchpoints) in KV cache!
 	const sharedArtifactPrefix =
 		`=== SHARED VERIFICATION ARTIFACT ===\n` +
-		`Problem / Specification:\n${authoritativeSpec}${fullContextSection}\n` +
+		`Problem / Specification:\n${authoritativeSpec}${fullContextSection}${telemetryBlock}\n` +
 		`=== END SHARED VERIFICATION ARTIFACT ===\n\n`;
 
 	const candBlock = `Agent Candidate Summary:\n${candidateSolution.trim()}\n\n`;
@@ -1635,10 +2032,10 @@ export function buildCodeReviewPrompts(
 		`1. Omitted specification clauses: verify every requirement, option/parameter combination, return field/type, formatting rule, and error contract in the specification against the actual code/diff.\n` +
 		`2. Missed parallel / twin codepaths: inspect the Cross-Repo Parallel Touchpoints and sibling files for any untouched twin implementation that also needs the fix — including synchronous vs asynchronous counterparts, delegating/composition wrappers, metadata/type projections, sibling backends/adapters/implementations, and public barrel/type exports.\n` +
 		`3. Shallow-vs-deep copy aliasing (\`dict(x)\` / \`{...x}\` / \`slice()\` leaving nested arrays/lists/dicts/Maps/Sets shared) and cross-file caller/callee or TypeScript generic signature mismatches.\n` +
-		`4. Pre-existing HEAD test integrity: if the manifest warns that pre-existing tracked \`HEAD\` test assertions were altered/removed, verify whether production code broke an existing contract that pristine \`HEAD\` tests expect.\n` +
+		`4. Pre-existing HEAD test integrity: if the manifest warns that pre-existing tracked \`HEAD\` test assertions were altered/removed, verify whether production code broke an existing contract that pristine \`HEAD\` tests expect.${visualClauseBranch1}\n` +
 		`Before emitting your final VERDICT, write a compact numbered specification-clause checklist (\`[C1]\`, \`[C2]\`, ...) mapping every distinct requirement, option/flag interaction, edge case, and error/fallback rule in the Problem / Specification to the exact \`file:line\` that enforces it (or \`MISSING / MISMATCH\` if absent or divergent).\n` +
-		`STRICT ANTI-HALLUCINATION RULE: Do NOT invent style nits or extra requirements not stated or implied by the specification and existing codebase contracts. Only output \`VERDICT: DEFECT_FOUND\` if you can cite an unimplemented specification clause, an untouched parallel codepath, or construct a concrete input + line-level failure trace.\n` +
-		`End with EITHER:\n\`VERDICT: VERIFIED\`\nOR:\n\`VERDICT: DEFECT_FOUND\`\n\`WITNESS: <missing spec clause / untouched parallel file:symbol / concrete input + line-level failure trace>\``;
+		`${antiHallucinationBranch1}\n` +
+		`End with EITHER:\n\`VERDICT: VERIFIED\`\nOR:\n\`VERDICT: DEFECT_FOUND\`\n\`WITNESS: <missing spec clause / untouched parallel file:symbol / concrete visual defect or input + line-level trace>\``;
 
 	const branch2User =
 		`${sharedArtifactPrefix}${candBlock}` +
@@ -1648,7 +2045,7 @@ export function buildCodeReviewPrompts(
 		`2. Precedence, override & collision rules: when explicit user definitions, custom handlers/routes, existing fields/keys, or subclass overrides collide with implicit/default/flattened/inherited behavior, does the code enforce the exact winner/error rule without clobbering or duplicating explicit entries?\n` +
 		`3. Opt-out / disabled flags & polarity toggles: when boolean/config options are explicitly \`false\`/\`False\`/\`None\`/\`undefined\` or omitted, do extra fields/headers/metadata still leak into the output?\n` +
 		`4. Degenerate & language-trap boundaries: empty inputs (\`''\`, \`[]\`, \`{}\`), \`null\`/\`None\`/\`undefined\`, falsy \`0\`/\`False\` confused with missing values, Python \`isinstance(True, int)\`, multi-chunk stream splits mid-token/mid-delimiter (ensuring buffer progress with zero infinite loops), and circular/non-standard objects.\n` +
-		`5. Pass-to-Pass (P2P) Legacy Backward-Compatibility & Pristine HEAD Tests: when new directives/options/syntax are NOT used — or when pre-existing legacy syntax/comments/inputs appear — does behavior remain 100% backward-compatible with \`HEAD\` (including passing pristine \`HEAD\` test assertions without weakening existing tests)?\n` +
+		`5. Pass-to-Pass (P2P) Legacy Backward-Compatibility & Pristine HEAD Tests: when new directives/options/syntax are NOT used — or when pre-existing legacy syntax/comments/inputs appear — does behavior remain 100% backward-compatible with \`HEAD\` (including passing pristine \`HEAD\` test assertions without weakening existing tests)?${visualClauseBranch2}\n` +
 		`STRICT ANTI-HALLUCINATION RULE: Do NOT invent stricter rejection rules than the specification and existing codebase contracts allow. Only output \`VERDICT: DEFECT_FOUND\` if you can cite the violated specification rule or broken legacy contract AND trace a concrete input line-by-line.\n` +
 		`End with EITHER:\n\`VERDICT: VERIFIED\`\nOR:\n\`VERDICT: DEFECT_FOUND\`\n\`NEGATIVE_WITNESS: <concrete negative/conflict/legacy input -> actual code output/error vs required output/error + file:line>\``;
 
@@ -1660,7 +2057,7 @@ export function buildCodeReviewPrompts(
 		`=== YOUR AUDIT ROLE: IMPARTIAL SPECIFICATION & BACKWARD-COMPATIBILITY ARBITRATOR ===\n` +
 		`Adjudicate the findings above strictly against the Problem / Specification and Actual Workspace Source Files:\n` +
 		`1. REJECT false alarms & P2P regression traps: if the current code already handles the claimed input properly, OR if an auditor invented an extra requirement/rejection not supported by the specification, OR if tightening validation as suggested would break pre-existing legacy callers/default behavior when new options/syntax are not used, output \`ARBITRATOR_DECISION: FALSE_ALARM_IGNORE\`.\n` +
-		`2. CONFIRM genuine bugs/omissions/regressions: if ANY claimed missing specification clause, untouched parallel/twin codepath (sync/async counterpart, delegating wrapper, sibling implementation), negative-path/precedence flaw, infinite-loop, or broken pass-to-pass \`HEAD\` compatibility (including weakened pre-existing \`HEAD\` test assertions) is genuinely reproducible against the actual code, output:\n` +
+		`2. CONFIRM genuine bugs/omissions/regressions: if ANY claimed missing specification clause, untouched parallel/twin codepath (sync/async counterpart, delegating wrapper, sibling implementation), negative-path/precedence flaw, infinite-loop, broken pass-to-pass \`HEAD\` compatibility (including weakened pre-existing \`HEAD\` test assertions)${arbitratorVisualRule} is genuinely reproducible against the actual code/renders, output:\n` +
 		`\`ARBITRATOR_DECISION: CONFIRMED_DEFECT\`\n` +
 		`\`REQUIRED_CORRECTION: <exact minimal fix across all required files preserving 100% pass-to-pass HEAD compatibility>\`\n` +
 		`\`NEGATIVE_PROBE_CASE: <concrete failing input and expected outcome/exception to verify with verify_probe>\``;
@@ -1708,25 +2105,173 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		return config.enabled;
 	};
 
+	const isPhaseJudgeEnabled = (): boolean =>
+		config.tempGuard &&
+		process.env.QWEN_BOOST_NO_PHASE_JUDGE !== "1" &&
+		!hasExplicitCodingTemperatureEnv();
+
+	const appendPhaseLog = (
+		trigger: string,
+		prevPhase: ExecutionPhase,
+		nextPhase: ExecutionPhase,
+		reason: string,
+	): void => {
+		const logPath = process.env.QWEN_BOOST_PHASE_LOG?.trim();
+		if (!logPath) return;
+		try {
+			const line = JSON.stringify({
+				ts: new Date().toISOString(),
+				trigger,
+				prevPhase,
+				phase: nextPhase,
+				temperature: PHASE_PROFILES[nextPhase].temperature,
+				errorOverrideActive: runState.errorOverrideActive,
+				judgeCalls: runState.phaseJudgeCallCount,
+				reason,
+			});
+			fs.appendFileSync(logPath, `${line}\n`, "utf8");
+		} catch {
+			// ignore diagnostic log errors
+		}
+	};
+
+	const triggerErrorOverridePhase = (trigger: string, reason: string): void => {
+		const prev = runState.currentPhase;
+		runState.errorOverrideActive = true;
+		runState.currentPhase = "DEBUG_AUDIT";
+		if (prev !== "DEBUG_AUDIT") {
+			appendPhaseLog(trigger, prev, "DEBUG_AUDIT", reason);
+		}
+	};
+
+	const clearErrorOverridePhase = (trigger: string, reason: string): void => {
+		if (!runState.errorOverrideActive) return;
+		const prev = runState.currentPhase;
+		runState.errorOverrideActive = false;
+		runState.currentPhase = runState.lastModelSelectedPhase;
+		if (prev !== runState.currentPhase) {
+			appendPhaseLog(trigger, prev, runState.currentPhase, reason);
+		}
+	};
+
+	const classifyExecutionPhaseWithModel = async (
+		ctx: ExtensionContext,
+		userPrompt: string,
+		activitySummary: string,
+		fallbackPhase: ExecutionPhase,
+	): Promise<ExecutionPhase> => {
+		const model = ctx.model;
+		if (
+			!model ||
+			!isPhaseJudgeEnabled() ||
+			!shouldApplyTokenGuard(model, config.forceAllModels) ||
+			typeof ctx.modelRegistry?.streamSimple !== "function"
+		) {
+			return fallbackPhase;
+		}
+
+		const boundedPrompt =
+			userPrompt.length > 3200
+				? `${userPrompt.slice(0, 2200)}\n...\n${userPrompt.slice(-900)}`
+				: userPrompt;
+		const userContent = activitySummary
+			? `Task Specification:\n${boundedPrompt}\n\nCurrent Active Work / Module Shift:\n${activitySummary}\n\nClassify the IMMEDIATE next execution phase.`
+			: `Task Specification:\n${boundedPrompt}\n\nClassify the initial execution phase for this task.`;
+
+		try {
+			const msg = await ctx.modelRegistry
+				.streamSimple(
+					model,
+					{
+						systemPrompt: PHASE_CLASSIFIER_SYSTEM_PROMPT,
+						messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
+					},
+					{
+						temperature: 0,
+						maxTokens: 320,
+						reasoning: model.reasoning ? "low" : undefined,
+						signal: AbortSignal.timeout(6000),
+					},
+				)
+				.result();
+
+			const visibleText = extractAssistantText(msg);
+			let parsed = parseExecutionPhase(visibleText);
+			if (!parsed) {
+				const thinkingText = msg.content
+					.filter((b): b is { type: "thinking"; thinking: string } => b.type === "thinking")
+					.map((b) => b.thinking)
+					.join("\n");
+				parsed = parseExecutionPhase(thinkingText, { requireTag: true });
+			}
+			const resolved = parsed ?? fallbackPhase;
+			if (msg.usage) {
+				pi.appendUsage({
+					kind: "qwen4-boost-phase-judge",
+					provider: msg.provider,
+					model: msg.model,
+					usage: msg.usage,
+					note: `phase=${resolved}`,
+				});
+			}
+			return resolved;
+		} catch {
+			return fallbackPhase;
+		}
+	};
+
 	// -------------------------------------------------------------------------
-	// 1. Reasoning Output-Budget, Context-Headroom & Temperature Guard (cache-safe)
+	// 1. Dynamic Phase Controller, KV-Aligned Visual Pruning, Output-Budget & Temp Guard
 	// -------------------------------------------------------------------------
-	pi.on("before_provider_request", (event, ctx) => {
+	pi.on("before_provider_request", async (event, ctx) => {
 		if (!isBoostEnabled() || (!config.tokenGuard && !config.tempGuard)) return undefined;
 		if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) {
 			return undefined;
 		}
+
+		if (
+			runState.pendingPhaseReevalReason &&
+			!runState.errorOverrideActive &&
+			runState.phaseJudgeCallCount < MAX_PHASE_JUDGE_CALLS &&
+			runState.activeUserPrompt &&
+			isPhaseJudgeEnabled()
+		) {
+			const reason = runState.pendingPhaseReevalReason;
+			const targetBucket = runState.lastClassifiedDomainBucket;
+			runState.pendingPhaseReevalReason = "";
+			const prev = runState.currentPhase;
+			runState.phaseJudgeCallCount += 1;
+			const nextPhase = await classifyExecutionPhaseWithModel(
+				ctx,
+				runState.activeUserPrompt,
+				reason,
+				runState.lastModelSelectedPhase,
+			);
+			runState.lastModelSelectedPhase = nextPhase;
+			if (targetBucket) {
+				runState.domainBucketPhaseCache.set(targetBucket, nextPhase);
+			}
+			if (!runState.errorOverrideActive) {
+				runState.currentPhase = nextPhase;
+			}
+			appendPhaseLog("module_shift_judge", prev, runState.currentPhase, reason);
+		}
+
 		const usageTokens = ctx.getContextUsage?.()?.tokens ?? null;
+		const activeThinkingLevel =
+			(ctx as { thinkingLevel?: string }).thinkingLevel ?? pi.getThinkingLevel?.();
 		return applyProviderRequestGuards(
 			event.payload as Record<string, unknown>,
 			ctx.model,
-			ctx.thinkingLevel,
+			activeThinkingLevel,
 			{
 				tokenGuard: config.tokenGuard,
 				tempGuard: config.tempGuard,
 				codingTemperature: config.codingTemperature,
 				forceAllModels: config.forceAllModels,
 				contextTokens: usageTokens,
+				phase: runState.currentPhase,
+				pruneState: runState,
 			},
 		);
 	});
@@ -1759,14 +2304,32 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	// IMPORTANT: Reset `runState` in `before_agent_start` (fired once per top-level user/idle-custom
 	// prompt), NOT in `agent_start` (which fires on every `agent.continue()` after `session_compact`,
 	// auto-retry, and `agent_before_settle` continuation).
-	pi.on("before_agent_start", (event, ctx) => {
+	pi.on("before_agent_start", async (event, ctx) => {
 		resetPerRunVerificationState(runState, ctx.cwd);
 		if (event.messageType === "user" && typeof event.prompt === "string" && event.prompt.trim()) {
 			runState.activeUserPrompt = event.prompt.trim();
 		}
 		if (!isBoostEnabled()) return;
+
+		if (runState.activeUserPrompt && isPhaseJudgeEnabled()) {
+			runState.phaseJudgeCallCount = 1;
+			const initialPhase = await classifyExecutionPhaseWithModel(
+				ctx,
+				runState.activeUserPrompt,
+				"",
+				"PRECISION_CODE",
+			);
+			runState.lastModelSelectedPhase = initialPhase;
+			runState.currentPhase = initialPhase;
+			appendPhaseLog("turn0_judge", "PRECISION_CODE", initialPhase, "Initial user prompt classification");
+			updateFooterStatus(ctx);
+		}
+
 		const guidelines = event.systemPromptOptions.promptGuidelines;
-		for (const bullet of CORE_REASONING_GUIDELINES) {
+		const activeGuidelines = PHASE_PROFILES[runState.currentPhase].lightweightTurn0Prompt
+			? CREATIVE_DESIGN_GUIDELINES
+			: CORE_REASONING_GUIDELINES;
+		for (const bullet of activeGuidelines) {
 			if (!guidelines.includes(bullet)) {
 				guidelines.push(bullet);
 			}
@@ -1805,9 +2368,25 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			if (normRel) runState.consecutiveEditErrorsByFile.delete(normRel);
 		}
 
-		// Surface a lightweight outline/slice hint when `read` truncates a large source file
+		// Surface a lightweight outline/slice hint when `read` truncates a large source file,
+		// and record any read image file so multimodal `adversarial_check` can inspect it too.
 		if (event.toolName === "read" && !event.isError) {
 			if (normRel) runState.consecutiveEditErrorsByFile.delete(normRel);
+			const readImg = event.content?.find((b) => b.type === "image") as
+				| { type: "image"; data?: string; mimeType?: string }
+				| undefined;
+			if (readImg && typeof readImg.data === "string" && readImg.data.length > 64) {
+				runState.latestVisualCaptures = [
+					...runState.latestVisualCaptures.slice(-1),
+					{
+						label: path.basename(rawPath || "read_image"),
+						mimeType: readImg.mimeType === "image/jpeg" ? "image/jpeg" : "image/png",
+						base64: readImg.data,
+						width: 0,
+						height: 0,
+					},
+				];
+			}
 			if (
 				!runState.codeSliceUsed &&
 				runState.readOutlineHintsShown < 2 &&
@@ -1828,8 +2407,9 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			}
 		}
 
-		// Append actionable recovery diagnostic when a `bash` command hits timeout
+		// Append actionable recovery diagnostic when a `bash` command hits timeout, and engage DEBUG_AUDIT on bash failure
 		if (event.toolName === "bash" && event.isError) {
+			triggerErrorOverridePhase("bash_error", "Bash command exited with error");
 			const firstText = event.content?.find((b) => b.type === "text");
 			if (
 				firstText &&
@@ -1849,7 +2429,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			}
 		}
 
-		if (config.verifyGuard) {
+		if (config.verifyGuard || isPhaseJudgeEnabled()) {
 			if (!event.isError && (event.toolName === "edit" || event.toolName === "write")) {
 				if (normRel) runState.consecutiveEditErrorsByFile.delete(normRel);
 				if (rawPath && !DOC_ONLY_FILE_RE.test(rawPath) && !LOCK_OR_GENERATED_FILE_RE.test(rawPath)) {
@@ -1871,7 +2451,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 						if (/\.(?:ts|tsx|mts|cts)$/i.test(normRel) && fs.existsSync(path.join(ctx.cwd, "tsconfig.json"))) {
 							runState.tsTypecheckPending = true;
 						}
-					} else if (!runState.warnedMutatedTestFiles.has(normRel)) {
+					} else if (config.verifyGuard && !runState.warnedMutatedTestFiles.has(normRel)) {
 						const mutated = inspectModifiedHeadTests(ctx.cwd).find((m) => m.relPath === normRel);
 						if (mutated) {
 							runState.warnedMutatedTestFiles.add(normRel);
@@ -1883,21 +2463,54 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 						}
 					}
 
-					const thrashMsg = evaluateEditThrash(
-						normRel,
-						fileEditCount,
-						runState.editsSinceLastAudit,
-						runState.thrashWarningCount,
-					);
-					if (thrashMsg) {
-						runState.thrashWarningCount += 1;
-						trailingNotices.push(thrashMsg);
+					const domainBucket = computeFileDomainBucket(normRel || rawPath);
+					if (!runState.lastClassifiedDomainBucket) {
+						runState.lastClassifiedDomainBucket = domainBucket;
+						runState.domainBucketPhaseCache.set(domainBucket, runState.lastModelSelectedPhase);
+					} else if (domainBucket !== runState.lastClassifiedDomainBucket) {
+						runState.lastClassifiedDomainBucket = domainBucket;
+						const cachedBucketPhase = runState.domainBucketPhaseCache.get(domainBucket);
+						if (cachedBucketPhase) {
+							const prev = runState.currentPhase;
+							runState.lastModelSelectedPhase = cachedBucketPhase;
+							runState.pendingPhaseReevalReason = "";
+							if (!runState.errorOverrideActive && prev !== cachedBucketPhase) {
+								runState.currentPhase = cachedBucketPhase;
+								appendPhaseLog(
+									"bucket_cache_restore",
+									prev,
+									cachedBucketPhase,
+									`Returned to previously classified domain bucket ${domainBucket} (${normRel || rawPath})`,
+								);
+							}
+						} else {
+							const recentDirty = Array.from(runState.dirtyCodeFiles).slice(-6).join(", ");
+							runState.pendingPhaseReevalReason = `Switched active file edits to \`${normRel || rawPath}\` (domain bucket: ${domainBucket}; recent modified files: ${recentDirty})`;
+						}
+					}
+
+					if (config.verifyGuard) {
+						const thrashMsg = evaluateEditThrash(
+							normRel,
+							fileEditCount,
+							runState.editsSinceLastAudit,
+							runState.thrashWarningCount,
+							{
+								phase: runState.currentPhase,
+								errorOverrideActive: runState.errorOverrideActive,
+							},
+						);
+						if (thrashMsg) {
+							runState.thrashWarningCount += 1;
+							trailingNotices.push(thrashMsg);
+						}
 					}
 				}
 			} else {
 				const bashCmd =
 					event.toolName === "bash" && typeof event.input?.command === "string" ? event.input.command : "";
 				const isPreMaterializationExecProbe =
+					config.verifyGuard &&
 					runState.dirtyCodeFiles.size === 0 &&
 					(event.toolName === "verify_probe" ||
 						(event.toolName === "bash" &&
@@ -1918,29 +2531,65 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					}
 				}
 
-				if (event.toolName === "verify_probe" && !event.isError) {
+				if (event.toolName === "verify_probe") {
 					const details = event.details as
-						| { exitCode?: number | null; hasNegativeCoverage?: boolean; typecheckClean?: boolean }
+						| {
+								runtime?: string;
+								exitCode?: number | null;
+								hasNegativeCoverage?: boolean;
+								typecheckClean?: boolean;
+								typecheckFailed?: boolean;
+								browserErrorCount?: number;
+								browserCaptures?: VisualCaptureImage[];
+								browserTelemetry?: string;
+						  }
 						| undefined;
-					if (details?.exitCode === 0) {
+					if (Array.isArray(details?.browserCaptures) && details.browserCaptures.length > 0) {
+						runState.latestVisualCaptures = details.browserCaptures.slice(-2);
+					}
+					if (typeof details?.browserTelemetry === "string" && details.browserTelemetry.trim()) {
+						runState.latestBrowserTelemetry = details.browserTelemetry.trim();
+					}
+					const hasProbeFailure =
+						event.isError ||
+						details?.exitCode !== 0 ||
+						details?.typecheckFailed === true ||
+						(details?.browserErrorCount ?? 0) > 0;
+					if (hasProbeFailure) {
+						triggerErrorOverridePhase(
+							"verify_probe_failure",
+							`verify_probe(${details?.runtime ?? "unknown"}) reported failure/errors`,
+						);
+					} else if (details?.exitCode === 0) {
 						runState.verifiedSinceLastEdit = true;
+						if (details.runtime === "browser") {
+							runState.browserProbeVerified = true;
+						}
 						if (details.hasNegativeCoverage) {
 							runState.negativeProbeVerified = true;
 						}
 						if (details.typecheckClean) {
 							runState.tsTypecheckPending = false;
 						}
+						clearErrorOverridePhase("verify_probe_clean", "Clean verify_probe passed");
 					}
 				} else if (event.toolName === "adversarial_check" && !event.isError) {
-					const details = event.details as { mode?: string } | undefined;
+					const details = event.details as { mode?: string; confirmedDefect?: boolean } | undefined;
 					if (details?.mode === "code_review" || runState.dirtyCodeFiles.size > 0) {
 						runState.adversarialCheckCount += 1;
 						runState.editsSinceLastAudit = 0;
 						runState.editCountsByFile.clear();
 					}
+					if (details?.confirmedDefect === true) {
+						triggerErrorOverridePhase("adversarial_confirmed_defect", "adversarial_check confirmed a defect");
+					} else if (details?.confirmedDefect === false) {
+						clearErrorOverridePhase("adversarial_clean", "adversarial_check verified clean");
+					}
 				} else if (event.toolName === "bash" && !event.isError) {
+					let ranCleanVerification = false;
 					if (isVerificationBashCommand(bashCmd)) {
 						runState.verifiedSinceLastEdit = true;
+						ranCleanVerification = true;
 					}
 					if (isRepoTestSuiteCommand(bashCmd)) {
 						runState.repoTestRunSeen = true;
@@ -1949,9 +2598,14 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 						if (isBroadRepoTestCommand(bashCmd)) {
 							runState.broadRepoTestsPassedSinceLastEdit = true;
 						}
+						ranCleanVerification = true;
 					}
 					if (isTsTypecheckCommand(bashCmd)) {
 						runState.tsTypecheckPending = false;
+						ranCleanVerification = true;
+					}
+					if (ranCleanVerification) {
+						clearErrorOverridePhase("bash_verify_clean", "Clean bash verification/test passed");
 					}
 				}
 			}
@@ -1987,6 +2641,10 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		if (!gate.shouldBlock) return;
 
 		runState.settleGuardCount += 1;
+		triggerErrorOverridePhase(
+			"settlement_gate_block",
+			`Settlement gate blocked (${gate.missingReasons.join(", ")})`,
+		);
 		return {
 			continue: true,
 			entries: [
@@ -2100,12 +2758,13 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		name: "verify_probe",
 		label: "Verify Probe",
 		description:
-			"Execute a self-contained verification script (`python`, `node` with native TypeScript `.ts`/`.tsx`, extensionless `./src/...` imports, `tsconfig.json` `paths`, and optional `checkTypes: true` `tsc --noEmit` verification, or `bash`) against the workspace root with automatic cleanup so zero untracked files remain in the repository.",
+			"Execute a self-contained verification script (`python`, `node` with native TypeScript `.ts`/`.tsx` and optional `checkTypes: true`, `bash`, or `browser` — which auto-builds & serves web/UI/Canvas/WebGL apps in-process, launches 1920x1080 hardware-WebGL2 Playwright Chromium with `{ page, context, url, capture, assert }`, checks console/shader errors & live FPS, and returns lossless PNG screenshots as multimodal images) with automatic cleanup so zero untracked files remain in the repository.",
 		promptSnippet:
-			"Run an auto-cleaned Python, TypeScript/Node (with optional tsc type-checking), or Bash verification script with zero repo residue",
+			"Run an auto-cleaned Python, TypeScript/Node, Bash, or Headless-Browser/WebGL2 visual verification probe with zero repo residue",
 		promptGuidelines: [
-			"Prefer `verify_probe` (`python` or `node`, which natively runs TypeScript, extensionless `./src/...` imports, `tsconfig` `paths`, and `checkTypes: true` for `@ts-expect-error` / generic inference checks) over writing scratch test files into the repo.",
-			"When verifying code changes with `verify_probe`, ALWAYS include negative, conflict & backward-compatibility assertions alongside happy paths: invalid/malformed inputs (`try/except` or `assert.throws` checking exact error types), opt-out/disabled options (`false`/`None`), explicit-vs-implicit override/collision precedence, empty/null/chunk-boundary inputs, and legacy/default caller behavior (or small-N randomized brute-force differential fuzzing on standalone algorithmic tasks).",
+			"Prefer `verify_probe` (`python`, `node` for TypeScript/ESM + `checkTypes: true`, or `browser` for web/UI/Canvas/3D WebGL apps) over writing scratch test files or spawning background `nohup vite &` servers in `bash`.",
+			"On web, UI, or 3D WebGL tasks, call `verify_probe(runtime='browser', code=\"await capture('hero'); ...\")` to inspect actual rendered screenshots, check live FPS (>= 20 FPS), and verify zero console/WebGL shader errors.",
+			"When verifying code changes with `verify_probe`, ALWAYS include negative, conflict & backward-compatibility assertions alongside happy paths: invalid/malformed inputs (`try/except` or `assert.throws` checking exact error types), opt-out/disabled options (`false`/`None`), explicit-vs-implicit override/collision precedence, empty/null/chunk-boundary inputs, and legacy/default caller behavior (or interactive cancel/undo/state-reversal assertions in `browser` probes).",
 		],
 		annotations: {
 			readOnlyHint: false,
@@ -2128,6 +2787,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			});
 
 			let typecheckClean = Boolean(res.typecheck?.available && res.typecheck.passed);
+			let typecheckFailed = Boolean(res.typecheck?.available && !res.typecheck.passed);
 			let outputText = res.formatted;
 
 			// Non-blocking advisory TypeScript check on modified .ts/.tsx files when checkTypes wasn't explicitly set
@@ -2149,6 +2809,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 							.split(/\r?\n/)
 							.filter((ln) => dirtyRelNames.some((rel) => rel && ln.includes(rel)));
 						if (matchingLines.length > 0) {
+							typecheckFailed = true;
 							const onlyUnusedLint = matchingLines.every((ln) => /\berror TS(?:6133|6192|6196)\b/.test(ln));
 							const diagHeader = onlyUnusedLint
 								? `[TypeScript Unused-Identifier Notice (TS6133/TS6196)] Runtime execution passed; remove unused local/import identifier(s) so strict \`noUnusedLocals\`/\`noUnusedParameters\` checks pass:`
@@ -2162,7 +2823,11 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				}
 			}
 
-			if (res.exitCode === 0 && runState.dirtyCodeFiles.size > 0 && !cov.hasNegativeCoverage) {
+			const browserCaptures = res.browser?.captures ?? [];
+			const browserErrorCount = res.browser
+				? res.browser.pageErrors.length + res.browser.shaderErrors.length + res.browser.consoleErrors.length
+				: 0;
+			if (res.exitCode === 0 && runtime !== "browser" && runState.dirtyCodeFiles.size > 0 && !cov.hasNegativeCoverage) {
 				const standaloneHint = !runState.repoTestRunSeen
 					? " For standalone algorithmic tasks, compare against a small-N randomized brute-force oracle (`random` / `Math.random`) and verify maximum-N runtime."
 					: "";
@@ -2172,8 +2837,26 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					standaloneHint;
 			}
 
+			const contentBlocks: Array<
+				{ type: "text"; text: string } | { type: "image"; mimeType: string; data: string }
+			> = [{ type: "text", text: outputText }];
+
+			if (runtime === "browser" && browserCaptures.length > 0 && ctx.model?.input?.includes("image")) {
+				for (const cap of browserCaptures.slice(0, 3)) {
+					contentBlocks.push({
+						type: "image",
+						mimeType: cap.mimeType,
+						data: cap.base64,
+					});
+				}
+			}
+
+			const browserTelemetry = res.browser
+				? `fps=${res.browser.fps}${res.browser.gpuRenderer ? ` (headless test adapter: ${res.browser.gpuRenderer})` : ""}, pageErrors=${res.browser.pageErrors.length}, shaderErrors=${res.browser.shaderErrors.length}, consoleErrors=${res.browser.consoleErrors.length}${res.browser.visualMetrics ? `, nonBlack=${res.browser.visualMetrics.nonBlackPct}%, colorBuckets=${res.browser.visualMetrics.distinctColorBuckets}, lumP50=${res.browser.visualMetrics.luminanceP50}, dynRange=${res.browser.visualMetrics.dynamicRange}` : ""}`
+				: undefined;
+
 			return {
-				content: [{ type: "text", text: outputText }],
+				content: contentBlocks,
 				details: {
 					runtime: params.runtime,
 					exitCode: res.exitCode,
@@ -2182,6 +2865,15 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					hasNegativeCoverage: cov.hasNegativeCoverage,
 					negativeSignals: cov.signals,
 					typecheckClean,
+					typecheckFailed,
+					...(res.browser
+						? {
+								browserFps: res.browser.fps,
+								browserErrorCount,
+								browserCaptures,
+								browserTelemetry,
+						  }
+						: {}),
 				},
 			};
 		},
@@ -2250,6 +2942,10 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			}
 			const fullContextSection = contextBlocks.length > 0 ? `\n\n${contextBlocks.join("\n\n")}` : "";
 
+			const supportsVision = Boolean(model.input?.includes("image"));
+			const attachedCaptures =
+				autoMode === "code_review" && supportsVision ? runState.latestVisualCaptures.slice(-2) : [];
+
 			const runBranch = async (
 				label: string,
 				systemPrompt: string,
@@ -2260,13 +2956,24 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			): Promise<{ label: string; text: string; stopReason: string }> => {
 				const timeoutSig = AbortSignal.timeout(branchTimeoutMs);
 				const combinedSignal = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
+				const userContent =
+					attachedCaptures.length > 0
+						? [
+								{ type: "text" as const, text: userPrompt },
+								...attachedCaptures.map((c) => ({
+									type: "image" as const,
+									mimeType: c.mimeType,
+									data: c.base64,
+								})),
+						  ]
+						: userPrompt;
 				try {
 					const msg = await ctx.modelRegistry
 						.streamSimple(
 							model,
 							{
 								systemPrompt,
-								messages: [{ role: "user", content: userPrompt, timestamp: Date.now() }],
+								messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
 							},
 							{
 								temperature,
@@ -2314,7 +3021,10 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			if (autoMode === "code_review") {
 				branch1Label = "completeness-verifier";
 				branch2Label = "negative-path-breaker";
-				const built = buildCodeReviewPrompts(authoritativeSpec, fullContextSection, params.candidateSolution);
+				const built = buildCodeReviewPrompts(authoritativeSpec, fullContextSection, params.candidateSolution, {
+					telemetrySummary: runState.latestBrowserTelemetry,
+					imageCount: attachedCaptures.length,
+				});
 				sharedSystem = built.sharedSystemPrompt;
 				branch1User = built.branch1User;
 				branch2User = built.branch2User;
@@ -2429,7 +3139,8 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	// -------------------------------------------------------------------------
 	const updateFooterStatus = (ctx: ExtensionContext) => {
 		if (!ctx.hasUI) return;
-		ctx.ui.setStatus("qwen4-boost", isBoostEnabled() ? "qwen4-boost:on" : undefined);
+		const phaseSuffix = isPhaseJudgeEnabled() ? `:${runState.currentPhase}` : "";
+		ctx.ui.setStatus("qwen4-boost", isBoostEnabled() ? `qwen4-boost:on${phaseSuffix}` : undefined);
 	};
 
 	pi.on("session_start", (_event, ctx) => {
@@ -2467,8 +3178,11 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				isBoostEnabled() && config.tokenGuard && shouldApplyTokenGuard(ctx.model, config.forceAllModels);
 			const tempGuardActive =
 				isBoostEnabled() && config.tempGuard && shouldApplyTokenGuard(ctx.model, config.forceAllModels);
+			const activeTemp = isPhaseJudgeEnabled()
+				? PHASE_PROFILES[runState.currentPhase].temperature
+				: config.codingTemperature;
 			ctx.ui.notify(
-				`pi-qwen4-boost: enabled=${isBoostEnabled()}, tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${config.codingTemperature}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
+				`pi-qwen4-boost v0.8.0: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
 				"info",
 			);
 		},

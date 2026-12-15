@@ -6,12 +6,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import {
+	PHASE_PROFILES,
 	analyzeProbeNegativeCoverage,
 	applyProviderRequestGuards,
 	buildAuthoritativeSpecification,
 	buildCodeReviewPrompts,
 	canonicalizeToolCallSignature,
 	collectWorkspaceCodeSnapshot,
+	computeFileDomainBucket,
 	computeTargetMaxTokens,
 	consumePostCompactionSpecAnchor,
 	countPayloadToolResults,
@@ -24,9 +26,12 @@ import {
 	evaluateSettlementGate,
 	inspectModifiedHeadTests,
 	isBroadRepoTestCommand,
+	isFrontendOrGraphicsFilePath,
 	isRepoTestSuiteCommand,
 	isTsTypecheckCommand,
 	isVerificationBashCommand,
+	parseExecutionPhase,
+	pruneHistoricalToolImages,
 	resetPerRunVerificationState,
 	sanitizeBashToolInput,
 	shouldApplyTokenGuard,
@@ -1274,6 +1279,12 @@ describe("v0.6.3 materialization guard, continuation-safe state reset, and real 
 			});
 			req.on("end", () => {
 				const parsed = JSON.parse(body) as Record<string, unknown>;
+				const firstMsgStr = JSON.stringify((parsed.messages as unknown[] | undefined)?.[0] ?? "");
+				if (firstMsgStr.includes("execution-phase controller")) {
+					res.writeHead(200, { "Content-Type": "text/event-stream" });
+					res.end(buildSseText("phase_judge", "PHASE: PRECISION_CODE"));
+					return;
+				}
 				observedPayloads.push(parsed);
 				const step = callIdx++;
 				res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -1379,6 +1390,531 @@ describe("v0.6.3 materialization guard, continuation-safe state reset, and real 
 			const step5Serialized = JSON.stringify(observedPayloads[5]);
 			assert.match(step5Serialized, /\[Negative-Path & Specification Gate\]/);
 			assert.match(step5Serialized, /unverified_latest_edit/);
+		} finally {
+			server.close();
+			fs.rmSync(wsDir, { recursive: true, force: true });
+			fs.rmSync(agDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("v0.7.0 browser visual probe, multimodal token guard, UI settlement gate & daemon detachment", () => {
+	it("caps base64 image_url payloads in estimatePayloadPromptTokens so screenshots do not starve max_tokens", () => {
+		const fakeBase64 = "A".repeat(1_600_000); // ~1.2 MB image
+		const payload = {
+			messages: [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "Inspect this rendered screenshot:" },
+						{ type: "image_url", image_url: { url: `data:image/jpeg;base64,${fakeBase64}` } },
+					],
+				},
+			],
+		};
+		const est = estimatePayloadPromptTokens(payload);
+		assert.ok(est < 5000, `Expected bounded vision token estimate (<5000), got ${est}`);
+	});
+
+	it("detaches background dev-server stdio pipes in sanitizeBashToolInput without touching already-redirected commands", () => {
+		const cmd1 = { command: "npx vite preview --port 4173 & sleep 2 && curl http://127.0.0.1:4173" };
+		const r1 = sanitizeBashToolInput(cmd1);
+		assert.equal(r1.backgroundDaemonDetached, true);
+		assert.match(cmd1.command, /npx vite preview --port 4173 >\/dev\/null 2>&1 <\/dev\/null &\s+sleep 2/);
+
+		const cmd2 = { command: "npx vite preview --port 4173 > /tmp/vite.log 2>&1 & sleep 1" };
+		const r2 = sanitizeBashToolInput(cmd2);
+		assert.equal(r2.backgroundDaemonDetached, false);
+		assert.equal(cmd2.command, "npx vite preview --port 4173 > /tmp/vite.log 2>&1 & sleep 1");
+	});
+
+	it("allows passing browser probes to satisfy UI/graphics-only dirty files while strictly preserving negative unit probe enforcement on backend/MVC/exporter modules", () => {
+		assert.equal(isFrontendOrGraphicsFilePath("src/ui/toolbar.ts"), true);
+		assert.equal(isFrontendOrGraphicsFilePath("src/world/shaders.glsl"), true);
+		assert.equal(isFrontendOrGraphicsFilePath("src/style.css"), true);
+		assert.equal(isFrontendOrGraphicsFilePath("src/export/png.ts"), false);
+		assert.equal(isFrontendOrGraphicsFilePath("src/worker/erosion.ts"), false);
+		// Backend MVC / Python / Rust / Go / Solidity paths must NEVER be misclassified as frontend
+		assert.equal(isFrontendOrGraphicsFilePath("django/views/generic/base.py"), false);
+		assert.equal(isFrontendOrGraphicsFilePath("myapp/ui/cli.py"), false);
+		assert.equal(isFrontendOrGraphicsFilePath("src/views/orders.ts"), false);
+		assert.equal(isFrontendOrGraphicsFilePath("src/controls/rbac.ts"), false);
+		assert.equal(isFrontendOrGraphicsFilePath("contracts/ui/Vault.sol"), false);
+
+		// A browser capture probe without exception/nullish/opt-out assertions must NOT mark negativeProbeVerified=true for backend modules
+		const browserCaptureCov = analyzeProbeNegativeCoverage("await capture('hero'); await capture('zoom');", "browser");
+		assert.equal(browserCaptureCov.hasNegativeCoverage, false);
+
+		const uiOnlyGate = evaluateSettlementGate({
+			dirtyCodeFiles: new Set(["src/ui/toolbar.ts", "src/style.css", "src/shaders/sky.glsl"]),
+			verifiedSinceLastEdit: true,
+			negativeProbeVerified: false,
+			browserProbeVerified: true,
+			adversarialCheckCount: 1,
+			settleGuardCount: 0,
+		});
+		assert.equal(uiOnlyGate.shouldBlock, false);
+
+		const mixedGate = evaluateSettlementGate({
+			dirtyCodeFiles: new Set(["src/ui/toolbar.ts", "src/export/png.ts"]),
+			verifiedSinceLastEdit: true,
+			negativeProbeVerified: false,
+			browserProbeVerified: true,
+			adversarialCheckCount: 1,
+			settleGuardCount: 0,
+		});
+		assert.equal(mixedGate.shouldBlock, true);
+		assert.ok(mixedGate.missingReasons.includes("missing_negative_probe"));
+	});
+
+	it("checks objective render failures in buildCodeReviewPrompts without injecting opinionated aesthetic styling bias", () => {
+		const built = buildCodeReviewPrompts("Build interactive 3D canvas app", "\n\nFiles:\nsrc/app.ts", "Implemented WebGL loop", {
+			telemetrySummary: "fps=14 (headless test adapter: ANGLE AMD Radeon Graphics), pageErrors=0, shaderErrors=0, nonBlack=99.2%",
+			imageCount: 2,
+		});
+		assert.ok(built.branch1User.startsWith(built.sharedArtifactPrefix));
+		assert.ok(built.branch2User.startsWith(built.sharedArtifactPrefix));
+		assert.match(built.sharedArtifactPrefix, /Browser & Visual Runtime Telemetry:\nfps=14/);
+		assert.match(built.branch1User, /Visual & Interactive Specification Compliance/);
+		assert.match(built.branch1User, /Do NOT second-guess or override the author's subjective art direction/);
+		assert.doesNotMatch(built.branch1User, /Visual Craft, Aesthetic Richness/);
+		const arbText = built.buildArbitratorUser("B1", "B2");
+		assert.doesNotMatch(arbText, /blobby\/monotone lost contrast/);
+
+		// Pure backend/SWE mode (0 images, no telemetry) omits visual clauses completely
+		const pureSwe = buildCodeReviewPrompts("Fix parser off-by-one", "\n\nFiles:\nsrc/parser.ts", "Fixed index");
+		assert.doesNotMatch(pureSwe.branch1User, /Visual & Interactive Specification Compliance/);
+		assert.match(pureSwe.branch1User, /Do NOT invent style nits, subjective aesthetic preferences, or extra requirements/);
+	});
+
+	it("executes verify_probe(runtime='browser') end-to-end at 1920x1080 with hardware WebGL2, reports WebGL Adapter, captures JPEG screenshots, and leaves zero file residue", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-browser-probe-"));
+		try {
+			fs.writeFileSync(
+				path.join(tmpDir, "index.html"),
+				[
+					"<!doctype html><html><body style='margin:0;background:#102030;color:#fff'>",
+					"<canvas id='cv' width='800' height='500' style='width:100vw;height:85vh;display:block'></canvas>",
+					"<button id='btn'>Mode: Orbit</button>",
+					"<script>",
+					"const c = document.getElementById('cv');",
+					"const ctx = c.getContext('2d');",
+					"let hue = 195;",
+					"function draw() {",
+					"  const g = ctx.createLinearGradient(0, 0, 800, 500);",
+					"  g.addColorStop(0, `hsl(${hue}, 70%, 55%)`);",
+					"  g.addColorStop(1, '#1a3a2a');",
+					"  ctx.fillStyle = g; ctx.fillRect(0, 0, 800, 500);",
+					"  requestAnimationFrame(draw);",
+					"}",
+					"requestAnimationFrame(draw);",
+					"document.getElementById('btn').onclick = () => { hue = 35; document.getElementById('btn').textContent = 'Mode: Sculpt'; };",
+					"</script></body></html>",
+				].join("\n"),
+				"utf8",
+			);
+			const beforeFiles = fs.readdirSync(tmpDir).sort();
+
+			const res = await runEphemeralProbe({
+				runtime: "browser",
+				cwd: tmpDir,
+				code: [
+					"await capture('before_click');",
+					"await page.click('#btn');",
+					"const txt = await page.textContent('#btn');",
+					"assert.equal(txt, 'Mode: Sculpt');",
+					"await capture('after_click');",
+					"console.log('BROWSER_OK');",
+				].join("\n"),
+			});
+
+			assert.equal(res.exitCode, 0, res.formatted);
+			assert.ok((res.browser?.captures.length ?? 0) === 2, "Expected 2 lossless PNG captures");
+			assert.equal(res.browser?.captures[0]?.mimeType, "image/png");
+			assert.equal(res.browser?.captures[0]?.width, 1920);
+			assert.equal(res.browser?.captures[0]?.height, 1080);
+			assert.ok((res.browser?.gpuRenderer?.length ?? 0) > 0, "Expected non-empty WebGL Adapter string");
+			assert.match(res.formatted, /WebGL Adapter:/);
+			assert.doesNotMatch(res.formatted, /Browser Performance Warning/);
+			assert.ok((res.browser?.fps ?? 0) >= 10, `Expected live rAF FPS >= 10, got ${res.browser?.fps}`);
+			assert.match(res.stdout, /BROWSER_OK/);
+			assert.deepEqual(fs.readdirSync(tmpDir).sort(), beforeFiles, "Expected zero leftover files in workspace");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("v0.8.0 model-driven dynamic execution phase controller & KV-aligned visual watermark pruning", () => {
+	const basaltModel = {
+		id: "qwen4-35b",
+		name: "Qwen4-35B-A3B",
+		api: "openai-completions",
+		provider: "basalt",
+		baseUrl: "http://127.0.0.1:18125/v1",
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		reasoning: true,
+		contextWindow: 196608,
+		maxTokens: 16384,
+	} as any;
+
+	it("parses execution phases accurately and maps phase profiles to temperature, token pacing, and anti-thrash rules", () => {
+		assert.equal(parseExecutionPhase("PHASE: CREATIVE_DESIGN"), "CREATIVE_DESIGN");
+		assert.equal(
+			parseExecutionPhase("Considering PRECISION_CODE vs CREATIVE_DESIGN...\nPHASE: ARCHITECT"),
+			"ARCHITECT",
+		);
+		assert.equal(
+			parseExecutionPhase("Considering CREATIVE_DESIGN vs PRECISION_CODE...", { requireTag: true }),
+			null,
+		);
+		assert.equal(parseExecutionPhase("DEBUG_AUDIT"), "DEBUG_AUDIT");
+
+		const iterPayload = {
+			max_tokens: 16384,
+			reasoning_effort: "xhigh",
+			messages: [
+				{ role: "user", content: "Build 3D scene" },
+				{ role: "tool", content: "ok1" },
+				{ role: "tool", content: "ok2" },
+				{ role: "tool", content: "ok3" },
+			],
+		};
+
+		// CREATIVE_DESIGN -> temp 1.0 + unbounded 49,152 max_tokens even on iterative tool turns
+		const creativeOut = applyProviderRequestGuards(iterPayload, basaltModel, "xhigh", {
+			phase: "CREATIVE_DESIGN",
+		});
+		assert.equal(creativeOut?.temperature, 1.0);
+		assert.equal(creativeOut?.max_tokens, 49152);
+
+		// PRECISION_CODE -> temp 0.6 + 32,768 iterative max_tokens pacing
+		const precisionOut = applyProviderRequestGuards(iterPayload, basaltModel, "xhigh", {
+			phase: "PRECISION_CODE",
+		});
+		assert.equal(precisionOut?.temperature, 0.6);
+		assert.equal(precisionOut?.max_tokens, 32768);
+
+		// DEBUG_AUDIT -> temp 0.5 + 32,768 iterative max_tokens pacing
+		const debugOut = applyProviderRequestGuards(iterPayload, basaltModel, "xhigh", {
+			phase: "DEBUG_AUDIT",
+		});
+		assert.equal(debugOut?.temperature, 0.5);
+		assert.equal(debugOut?.max_tokens, 32768);
+
+		// Anti-thrash is paused during clean CREATIVE_DESIGN polish, but re-engages immediately on errorOverrideActive or PRECISION_CODE
+		assert.equal(
+			evaluateEditThrash("src/shaders/sky.glsl", 12, 20, 0, {
+				phase: "CREATIVE_DESIGN",
+				errorOverrideActive: false,
+			}),
+			null,
+		);
+		assert.match(
+			evaluateEditThrash("src/shaders/sky.glsl", 12, 20, 0, {
+				phase: "CREATIVE_DESIGN",
+				errorOverrideActive: true,
+			}) ?? "",
+			/\[Anti-Thrash Checkpoint\]/,
+		);
+		assert.match(
+			evaluateEditThrash("src/export/png.ts", 12, 20, 0, {
+				phase: "PRECISION_CODE",
+				errorOverrideActive: false,
+			}) ?? "",
+			/\[Anti-Thrash Checkpoint\]/,
+		);
+		assert.equal(PHASE_PROFILES.ARCHITECT.temperature, 0.85);
+		assert.equal(computeFileDomainBucket("src/shaders/water.glsl"), "visual_ext");
+		assert.equal(computeFileDomainBucket("src/export/glb.ts"), "dir:src/export");
+		assert.equal(computeFileDomainBucket("tests/glb.test.ts"), "test");
+	});
+
+	it("prunes historical tool screenshots in KV-cache-aligned blocks while preserving genuine user images", () => {
+		const fakePng = `data:image/png;base64,${"B".repeat(20_000)}`;
+		const state = { imagePruneWatermark: 0 };
+		const messages: Array<Record<string, unknown>> = [
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "Match this user-uploaded reference art:" },
+					{ type: "image_url", image_url: { url: fakePng } },
+				],
+			},
+		];
+
+		// Append 6 tool screenshots (<= maxActive=6): zero mutation, watermark stays 0
+		for (let i = 1; i <= 6; i++) {
+			messages.push({ role: "tool", tool_call_id: `tc_${i}`, content: `probe ${i}` });
+			messages.push({
+				role: "user",
+				content: [
+					{ type: "text", text: "Attached image(s) from tool result:" },
+					{ type: "image_url", image_url: { url: fakePng } },
+				],
+			});
+		}
+		const payload1: Record<string, unknown> = { messages: [...messages] };
+		assert.equal(pruneHistoricalToolImages(payload1, state, { maxActive: 6, keepRecent: 2 }), false);
+		assert.equal(state.imagePruneWatermark, 0);
+
+		// Append 7th tool screenshot (> maxActive=6): advances watermark once so only latest 2 tool screenshots remain,
+		// while message[0] (genuine user-uploaded reference image!) remains 100% intact!
+		messages.push({ role: "tool", tool_call_id: "tc_7", content: "probe 7" });
+		messages.push({
+			role: "user",
+			content: [
+				{ type: "text", text: "Attached image(s) from tool result:" },
+				{ type: "image_url", image_url: { url: fakePng } },
+			],
+		});
+		const payload2: Record<string, unknown> = { messages: [...messages] };
+		assert.equal(pruneHistoricalToolImages(payload2, state, { maxActive: 6, keepRecent: 2 }), true);
+		const savedWatermark = state.imagePruneWatermark;
+		assert.ok(savedWatermark > 0);
+
+		const prunedMsgs = payload2.messages as Array<Record<string, unknown>>;
+		// User-uploaded image at index 0 is untouched
+		assert.match(JSON.stringify(prunedMsgs[0]), /data:image\/png;base64/);
+		// Count remaining tool image_url blocks across entire payload: 1 user + 2 kept tool = 3 total
+		const remainingImgs = JSON.stringify(prunedMsgs).match(/data:image\/png;base64/g) ?? [];
+		assert.equal(remainingImgs.length, 3);
+
+		// Appending 1 more tool screenshot (now 3 active after watermark <= maxActive=6) keeps the exact same watermark (prefix KV cache stays stable!)
+		messages.push({ role: "tool", tool_call_id: "tc_8", content: "probe 8" });
+		messages.push({
+			role: "user",
+			content: [
+				{ type: "text", text: "Attached image(s) from tool result:" },
+				{ type: "image_url", image_url: { url: fakePng } },
+			],
+		});
+		const payload3: Record<string, unknown> = { messages: [...messages] };
+		assert.equal(pruneHistoricalToolImages(payload3, state, { maxActive: 6, keepRecent: 2 }), true);
+		assert.equal(state.imagePruneWatermark, savedWatermark, "Watermark should remain stable until > maxActive again");
+	});
+
+	it("dynamically shifts temperature in a live pi process across CREATIVE_DESIGN -> 0ms DEBUG_AUDIT error override -> recovery -> PRECISION_CODE module shift", async () => {
+		const pkgRoot = path.resolve(import.meta.dirname, "..");
+		const piBin = path.join(pkgRoot, "node_modules", ".bin", "pi");
+		const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-phase-ws-"));
+		const agDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-phase-ag-"));
+		const phaseLogPath = path.join(agDir, "phase.jsonl");
+
+		const mainTurnPayloads: Array<Record<string, unknown>> = [];
+		const judgePrompts: string[] = [];
+		let mainStep = 0;
+
+		const buildSseToolCall = (id: string, name: string, argsObj: Record<string, unknown>) => {
+			const chunks = [
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [
+						{
+							index: 0,
+							delta: {
+								role: "assistant",
+								content: null,
+								tool_calls: [
+									{
+										index: 0,
+										id,
+										type: "function",
+										function: { name, arguments: JSON.stringify(argsObj) },
+									},
+								],
+							},
+							finish_reason: null,
+						},
+					],
+				},
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+					usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+				},
+			];
+			return `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`;
+		};
+
+		const buildSseText = (id: string, text: string) => {
+			const chunks = [
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
+				},
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+					usage: { prompt_tokens: 80, completion_tokens: 10, total_tokens: 90 },
+				},
+			];
+			return `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`;
+		};
+
+		const server = http.createServer((req, res) => {
+			let body = "";
+			req.on("data", (c) => {
+				body += c;
+			});
+			req.on("end", () => {
+				const parsed = JSON.parse(body) as Record<string, unknown>;
+				const msgsJson = JSON.stringify(parsed.messages ?? []);
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+
+				// Out-of-band model phase judge calls
+				if (msgsJson.includes("execution-phase controller")) {
+					judgePrompts.push(msgsJson);
+					const chosenPhase = msgsJson.includes("src/export/glb.ts")
+						? "PHASE: PRECISION_CODE"
+						: "PHASE: CREATIVE_DESIGN";
+					res.end(buildSseText(`judge_${judgePrompts.length}`, chosenPhase));
+					return;
+				}
+
+				mainTurnPayloads.push(parsed);
+				const step = mainStep++;
+				if (step === 0) {
+					// Turn 0 (CREATIVE_DESIGN -> temp=1.0): write shader
+					res.end(
+						buildSseToolCall("tc_1", "write", {
+							path: "src/shaders/sky.glsl",
+							content: "void main() { gl_FragColor = vec4(1.0); }\n",
+						}),
+					);
+				} else if (step === 1) {
+					// Turn 1 (still CREATIVE_DESIGN -> temp=1.0): run failing bash command -> triggers 0ms DEBUG_AUDIT!
+					res.end(buildSseToolCall("tc_2", "bash", { command: "exit 1" }));
+				} else if (step === 2) {
+					// Turn 2 (0ms error override active -> DEBUG_AUDIT -> temp=0.5): run passing verify_probe -> recovers CREATIVE_DESIGN!
+					res.end(
+						buildSseToolCall("tc_3", "verify_probe", {
+							runtime: "node",
+							code: "import assert from 'node:assert/strict'; assert.throws(() => { throw new Error('neg'); }); console.log('ok');",
+						}),
+					);
+				} else if (step === 3) {
+					// Turn 3 (recovered CREATIVE_DESIGN -> temp=1.0): switch domain bucket to binary exporter `src/export/glb.ts` -> triggers module-shift judge!
+					res.end(
+						buildSseToolCall("tc_4", "write", {
+							path: "src/export/glb.ts",
+							content: "export const MAGIC = 0x46546c67;\n",
+						}),
+					);
+				} else {
+					// Turn 4 (module-shift judge selected PRECISION_CODE -> temp=0.6): finish (with verifyGuard off so we settle cleanly)
+					res.end(buildSseText("done", "Completed shader and GLB exporter."));
+				}
+			});
+		});
+
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+		try {
+			const addr = server.address();
+			assert.ok(addr && typeof addr === "object");
+			fs.writeFileSync(
+				path.join(agDir, "models.json"),
+				JSON.stringify({
+					providers: {
+						basalt: {
+							baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+							api: "openai-completions",
+							apiKey: "local",
+							models: [
+								{
+									id: "qwen4-35b",
+									name: "Qwen4-35B-A3B-Test",
+									reasoning: true,
+									input: ["text", "image"],
+									contextWindow: 196608,
+									maxTokens: 16384,
+								},
+							],
+						},
+					},
+				}),
+				"utf8",
+			);
+			fs.writeFileSync(path.join(agDir, "settings.json"), JSON.stringify({ packages: [pkgRoot] }), "utf8");
+
+			const exitCode = await new Promise<number | null>((resolve, reject) => {
+				const child = spawn(
+					piBin,
+					[
+						"--agent-dir",
+						agDir,
+						"--no-session",
+						"--provider",
+						"basalt",
+						"--model",
+						"qwen4-35b",
+						"--thinking",
+						"xhigh",
+						"--mode",
+						"json",
+						"-p",
+						"Build a visually striking 3D WebGL wilderness terrain studio with atmospheric sky shaders and GLB export.",
+					],
+					{
+						cwd: wsDir,
+						stdio: ["ignore", "pipe", "pipe"],
+						env: {
+							...process.env,
+							QWEN_BOOST_NO_VERIFY_GUARD: "1",
+							QWEN_BOOST_PHASE_LOG: phaseLogPath,
+						},
+					},
+				);
+				child.on("error", reject);
+				child.on("close", (code) => resolve(code));
+			});
+			assert.equal(exitCode, 0);
+			assert.equal(judgePrompts.length, 2, `Expected 2 phase judge calls (Turn 0 + module shift), got ${judgePrompts.length}`);
+			assert.equal(mainTurnPayloads.length, 5, `Expected 5 main agent turns, got ${mainTurnPayloads.length}`);
+
+			// Turn 0 & Turn 1: CREATIVE_DESIGN -> temperature=1.0, lightweight Turn-0 prompt (no 1/2 symmetry paranoia)
+			assert.equal(mainTurnPayloads[0]?.temperature, 1.0);
+			assert.doesNotMatch(JSON.stringify(mainTurnPayloads[0]?.messages ?? []), /never assume 1\/2 symmetry/);
+			assert.equal(mainTurnPayloads[1]?.temperature, 1.0);
+
+			// Turn 2: right after failing `bash` (`exit 1`) -> 0ms DEBUG_AUDIT override -> temperature=0.5!
+			assert.equal(mainTurnPayloads[2]?.temperature, 0.5);
+
+			// Turn 3: right after passing `verify_probe` -> automatic recovery to CREATIVE_DESIGN -> temperature=1.0 & unbounded 49,152 output budget!
+			assert.equal(mainTurnPayloads[3]?.temperature, 1.0);
+			assert.equal(mainTurnPayloads[3]?.max_completion_tokens ?? mainTurnPayloads[3]?.max_tokens, 49152);
+
+			// Turn 4: right after writing `src/export/glb.ts` -> module-shift judge chose PRECISION_CODE -> temperature=0.6 & 32,768 iterative output budget!
+			assert.equal(mainTurnPayloads[4]?.temperature, 0.6);
+			assert.equal(mainTurnPayloads[4]?.max_completion_tokens ?? mainTurnPayloads[4]?.max_tokens, 32768);
+
+			const loggedLines = fs
+				.readFileSync(phaseLogPath, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l) as { trigger: string; phase: string; temperature: number });
+			assert.deepEqual(
+				loggedLines.map((l) => `${l.trigger}:${l.phase}@${l.temperature}`),
+				[
+					"turn0_judge:CREATIVE_DESIGN@1",
+					"bash_error:DEBUG_AUDIT@0.5",
+					"verify_probe_clean:CREATIVE_DESIGN@1",
+					"module_shift_judge:PRECISION_CODE@0.6",
+				],
+			);
 		} finally {
 			server.close();
 			fs.rmSync(wsDir, { recursive: true, force: true });

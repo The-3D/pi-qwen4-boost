@@ -41,15 +41,20 @@ See [`benchmarks/FRONTIER_RESULTS.md`](./benchmarks/FRONTIER_RESULTS.md) and [`b
 
 Models with `~3B` active parameters per token have strong reasoning priors and fast parallel throughput, but exhibit five predictable failure modes in stock coding-agent harnesses:
 
-1. **`16k` Output-Token Starvation (`before_provider_request` Guard)**
-   - Stock `pi` defaults OpenAI-compatible models to `maxTokens: 16384`. Because `<think>` tokens and visible tool-call JSON share `max_tokens`, deep reasoning (`10k–16k` tokens) truncates mid-thought or mid-JSON.
-   - **Fix:** Automatically lifts `max_tokens` / `max_completion_tokens` to `32768` (`49152` on `xhigh`), bounded safely to `50%` of the model's context window, without mutating the message prefix (preserving **100% KV prefix-cache hits**).
+1. **`16k` Output-Token Starvation & Fixed-Temperature Rigidity (`before_agent_start` / `before_provider_request` Dynamic Phase Controller)**
+   - Stock `pi` defaults OpenAI-compatible models to `maxTokens: 16384` (truncating deep `<think>` chains mid-JSON), while pinning a single static coding temperature across all workloads either hurts creative UI/shader/design synthesis (`0.6` too rigid) or increases algorithmic/debugging variance (`1.0` too noisy).
+   - **Fix (`v0.8.0`):** Queries the active model out-of-band (`reasoning: "low"`, `temp: 0`) at Turn 0 and on module-domain shifts (cached per domain bucket) to select the execution phase automatically without invalidating the main KV prefix cache:
+     - `CREATIVE_DESIGN` (`temp = 1.0`, `49,152` `max_tokens`, lightweight Turn-0 prompt, anti-thrash paused on clean state)
+     - `ARCHITECT` (`temp = 0.85`, `49,152` `max_tokens`)
+     - `PRECISION_CODE` (`temp = 0.60`, `32,768` iterative `max_tokens` pacing, full specification & symmetry guidelines)
+     - `DEBUG_AUDIT` (`temp = 0.50`, `0 ms` automatic override on compile, typecheck, runtime, shader, or test errors with automatic recovery once a clean probe passes)
+   - Also performs **KV-prefix-cache-aligned block-watermark pruning** of historical tool-result screenshots (`> 10` active tool images -> keep latest `4`) while leaving user-uploaded prompt images untouched.
 2. **Attention Dilution on Large File Reads (`code_slice` Tool)**
    - Reading 800+ line files causes `3B`-active attention heads to miss enclosing class state or upstream caller contracts.
    - **Fix:** `code_slice` extracts the exact numbered symbol body (`Class.method`, `Module::fn`, or `symbol`), top file imports, enclosing class/struct fields & constructor state, and cross-workspace upstream caller windows.
 3. **Parametric Overconfidence & Scratch-File Pollution (`verify_probe` Tool)**
    - Mental simulation frequently slips on parity, boundary `<` vs `<=`, or language type quirks (`isinstance(True, int)` in Python, `URIError` / microtask ordering in JS/TS), while ad-hoc `write` calls pollute git repos with untracked test scripts.
-   - **Fix:** `verify_probe` executes self-contained `python`, `node` (with native TypeScript `.mts` and relative `./src/...` workspace imports!), or `bash` probes against the workspace root and unconditionally cleans up its ephemeral script file.
+   - **Fix:** `verify_probe` executes self-contained `python`, `node` (with native TypeScript `.ts`/`.tsx`, `tsconfig` `paths`, and `checkTypes: true`), `bash`, or **`browser`** (`1920x1080` hardware-WebGL2 Playwright Chromium with in-process static serving, console/shader error & live FPS telemetry, and lossless PNG multimodal captures) against the workspace root and unconditionally cleans up ephemeral files.
 4. **Anchoring Bias vs. Uncalibrated Red-Team Hallucinations (`adversarial_check` Tool)**
    - Single-sample variance causes anchoring on plausible errors (such as assuming `1/2` symmetry without a constraint-preserving involution, or using shallow `dict(ctx)` instead of `deepcopy`), while naive red-team prompts (*"assume a fatal flaw"*) invent speculative nits that break working code.
    - **Fix:** `adversarial_check` captures the authoritative raw user prompt on `before_agent_start` (so agent paraphrases cannot drop edge-case clauses) and fires parallel requests via `ctx.modelRegistry.streamSimple`:
@@ -132,10 +137,11 @@ Copy [`examples/models.basalt.json`](./examples/models.basalt.json) to `~/.pi/ag
 
 ## Interactive Controls & Environment Flags
 
-- `/qwen-boost status` — show current boost, token-guard, and verification-guard status in `pi` TUI.
+- `/qwen-boost status` — show current boost, active execution phase & dynamic temperature, token-guard, and verification-guard status in `pi` TUI.
 - `/qwen-boost on` | `/qwen-boost off` — enable or disable hooks dynamically.
+- `/qwen-boost temp-on` | `/qwen-boost temp-off` — toggle dynamic phase/temperature management (or pin a fixed override via `QWEN_BOOST_TEMP=0.6`).
 - `/qwen-boost guard-on` | `/qwen-boost guard-off` — toggle the post-edit `agent_before_settle` verification guard.
-- `/qwen-boost force-on` — apply the output-token guard to any model/provider.
+- `/qwen-boost force-on` — apply the output-token and phase guards to any model/provider.
 - `--no-qwen-boost` CLI flag or `QWEN_BOOST_DISABLE=1` — disable hooks for a single invocation.
 
 ---

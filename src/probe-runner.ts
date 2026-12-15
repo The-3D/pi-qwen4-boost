@@ -4,8 +4,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { type BrowserProbeResult, runBrowserVisualProbe } from "./browser-probe.ts";
 
-export type ProbeRuntime = "python" | "node" | "bash";
+export type ProbeRuntime = "python" | "node" | "bash" | "browser";
 
 export interface ProbeOptions {
 	runtime: ProbeRuntime;
@@ -32,6 +33,7 @@ export interface ProbeResult {
 	stdout: string;
 	stderr: string;
 	typecheck?: TypecheckResult;
+	browser?: BrowserProbeResult;
 	formatted: string;
 }
 
@@ -413,6 +415,32 @@ export async function runProbeTypecheck(
 
 export async function runEphemeralProbe(options: ProbeOptions): Promise<ProbeResult> {
 	const { runtime, code, cwd, checkTypes = false, signal } = options;
+	if (runtime === "browser") {
+		const bRes = await runBrowserVisualProbe({
+			cwd,
+			code,
+			timeoutMs: options.timeoutMs ?? 45_000,
+			signal,
+		});
+		const tcRes = checkTypes ? await runProbeTypecheck(cwd, undefined, 20_000, signal) : undefined;
+		const tcFailed = Boolean(tcRes?.available && !tcRes.passed);
+		const effectiveExit = bRes.exitCode === 0 && tcFailed ? 1 : bRes.exitCode;
+		let formatted = bRes.formatted;
+		if (tcRes?.available && !tcRes.passed && tcRes.output) {
+			formatted += `\n--- tsc --noEmit diagnostics ---\n${tcRes.output}`;
+		}
+		return {
+			exitCode: effectiveExit,
+			timedOut: bRes.timedOut,
+			aborted: bRes.aborted,
+			durationMs: bRes.durationMs,
+			stdout: bRes.stdout,
+			stderr: bRes.stderr,
+			typecheck: tcRes,
+			browser: bRes,
+			formatted,
+		};
+	}
 	const timeoutMs = Math.min(90_000, Math.max(1_000, options.timeoutMs ?? 20_000));
 
 	// For Node/TypeScript (.mts), placing the ephemeral file inside `cwd` when writable
