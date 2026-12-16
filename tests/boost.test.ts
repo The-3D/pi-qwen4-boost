@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import {
+	PHASE_CLASSIFIER_SYSTEM_PROMPT,
 	PHASE_PROFILES,
 	analyzeProbeNegativeCoverage,
 	applyProviderRequestGuards,
@@ -2341,5 +2342,23 @@ describe("v0.8.2 HTML/UI design phase detection, LAN IP matching, and read-only 
 			fs.rmSync(wsDir, { recursive: true, force: true });
 			fs.rmSync(agDir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("v0.8.3 code/work review routing to DEBUG_AUDIT instead of QUICK_OPS", () => {
+	it("never classifies review/audit prompts as QUICK_OPS and routes them to DEBUG_AUDIT", () => {
+		assert.equal(isQuickOperationalPrompt("review the work that was already done in this session by another model"), false);
+		assert.equal(isQuickOperationalPrompt("show and review the changes in the repo"), false);
+		assert.equal(isQuickOperationalPrompt("audit the HTML page implementation for bugs"), false);
+		assert.equal(
+			inferFallbackExecutionPhase("review some work that was already done in the session by another model", ""),
+			"DEBUG_AUDIT",
+		);
+		assert.equal(
+			inferFallbackExecutionPhase("review the design and implementation changes", ""),
+			"DEBUG_AUDIT",
+		);
+		assert.match(PHASE_CLASSIFIER_SYSTEM_PROMPT, /NEVER use QUICK_OPS for reviewing code\/work/);
+		assert.match(PHASE_CLASSIFIER_SYSTEM_PROMPT, /DEBUG_AUDIT: Code review, work\/PR\/diff\/design review/);
 	});
 });

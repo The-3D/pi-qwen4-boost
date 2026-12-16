@@ -1,5 +1,5 @@
 /**
- * pi-qwen4-boost (v0.8.2)
+ * pi-qwen4-boost (v0.8.3)
  *
  * General reasoning & software-engineering accuracy booster for Qwen4-35B-A3B
  * and compact-active MoE reasoning models in @earendil-works/pi-coding-agent.
@@ -186,14 +186,14 @@ export const PHASE_PROFILES: Record<ExecutionPhase, PhaseProfile> = {
 	},
 };
 
-const PHASE_CLASSIFIER_SYSTEM_PROMPT =
+export const PHASE_CLASSIFIER_SYSTEM_PROMPT =
 	"You are a dynamic sampling-temperature and execution-phase controller for an autonomous software & design agent.\n" +
 	"Classify the agent's IMMEDIATE next work phase into EXACTLY ONE of:\n" +
-	"- QUICK_OPS: Direct operational, conversational, or lightweight interactive requests — opening/viewing an existing web page, URL, browser, or app, starting/stopping a dev server, running git/CLI commands, inspecting files/logs/status, or answering a quick question (NOT designing or building new HTML/UI/code).\n" +
+	"- QUICK_OPS: ONLY trivial operational errands — opening/launching a URL or browser window, starting/stopping a local dev server, running git commit/push/status, checking ports/processes, or answering a short conversational greeting/fact (NEVER use QUICK_OPS for reviewing code/work, auditing, debugging, coding, or design).\n" +
 	"- CREATIVE_DESIGN: Designing, authoring, or styling HTML pages, Frontend UI/UX, CSS/Tailwind/animations/layout, landing pages, web components, 3D modeling/procedural geometry/flora, GLSL/WGSL shaders, lighting, color palettes, Canvas/SVG/game visuals, or interactive visual polish.\n" +
 	"- ARCHITECT: Initial greenfield multi-file system scaffolding & high-level software architecture when non-visual.\n" +
 	"- PRECISION_CODE: Deterministic algorithms, math/combinatorics, parsers/compilers, backend APIs/databases, binary file encoders (PNG/GLB/CRC/zlib), smart contracts, CLI/systems logic, or writing unit tests.\n" +
-	"- DEBUG_AUDIT: Fixing a bug/regression, resolving compile/runtime/shader/test failures, security vulnerability auditing, or edge-case hardening.\n" +
+	"- DEBUG_AUDIT: Code review, work/PR/diff/design review & critique (including reviewing or verifying work already done in the session or by another model), hunting for bugs/regressions/edge cases, resolving compile/runtime/shader/test failures, security vulnerability auditing, or edge-case hardening.\n" +
 	"Reply with ONLY one line: PHASE: <QUICK_OPS|CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT>";
 
 export function parseExecutionPhase(raw: string, options: { requireTag?: boolean } = {}): ExecutionPhase | null {
@@ -216,7 +216,7 @@ export function isQuickOperationalPrompt(prompt: string): boolean {
 	const trimmed = prompt.trim();
 	if (!trimmed || trimmed.length > 260 || trimmed.includes("\n```")) return false;
 	if (
-		/\b(?:implement|build|create|design|redesign|style|restyle|mockup|layout|html|css|tailwind|landing\s+page|ui|ux|scaffold|refactor|fix\s+(?:the\s+)?bug|solve|prove|calculate|derive|algorithm|shader|component|endpoint|migration|regression|test\s+suite)\b/i.test(
+		/\b(?:review|audit|critique|verify|inspect|analyze|evaluate|validate|check\s+(?:the\s+|my\s+|this\s+|previous\s+)?(?:work|code|implementation|changes|diff|pr|patch|design|logic)|bug|defect|issue|broken|wrong|implement|build|create|design|redesign|style|restyle|mockup|layout|html|css|tailwind|landing\s+page|ui|ux|scaffold|refactor|fix\s+(?:the\s+)?bug|solve|prove|calculate|derive|algorithm|shader|component|endpoint|migration|regression|test\s+suite)\b/i.test(
 			trimmed,
 		)
 	) {
@@ -237,15 +237,19 @@ export function inferFallbackExecutionPhase(
 		return "PRECISION_CODE";
 	}
 	if (
+		/\b(?:code\s+review|review\s+(?:the\s+|this\s+|some\s+|previous\s+|existing\s+|all\s+)?(?:work|code|changes|implementation|diff|pr|patch|files|design)|audit\s+(?:the\s+|this\s+|some\s+)?(?:work|code|changes|implementation|security)|stack\s*trace|traceback|segfault|typeerror|referenceerror|syntaxerror|fix\s+(?:the\s+)?bug|regression)\b/i.test(
+			combined,
+		)
+	) {
+		return "DEBUG_AUDIT";
+	}
+	if (
 		/\bdomain bucket:\s*visual_ext\b/i.test(activitySummary) ||
 		/\b(?:html\s+design|web\s*page\s+design|landing\s+page|frontend|ui\/ux|ui\s+design|visual\s+design|stylesheet|css|tailwind|glassmorphism|typography|color\s+palette|animation|hero\s+section|three\.?js|webgl|canvas|svg|glsl|wgsl|shader|3d\s+scene|3d\s+terrain)\b/i.test(
 			combined,
 		)
 	) {
 		return "CREATIVE_DESIGN";
-	}
-	if (/\b(?:stack\s*trace|traceback|segfault|typeerror|referenceerror|syntaxerror|fix\s+(?:the\s+)?bug|regression)\b/i.test(combined)) {
-		return "DEBUG_AUDIT";
 	}
 	return fallbackPhase;
 }
@@ -3524,7 +3528,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				? PHASE_PROFILES[runState.currentPhase].temperature
 				: config.codingTemperature;
 			ctx.ui.notify(
-				`pi-qwen4-boost v0.8.2: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
+				`pi-qwen4-boost v0.8.3: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
 				"info",
 			);
 		},
