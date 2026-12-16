@@ -25,6 +25,8 @@ import {
 	evaluateEditThrash,
 	evaluatePreMaterializationProbe,
 	evaluateSettlementGate,
+	extractLatestUserPromptFromPayload,
+	inferFallbackExecutionPhase,
 	inspectModifiedHeadTests,
 	isBroadRepoTestCommand,
 	isFrontendOrGraphicsFilePath,
@@ -2136,6 +2138,204 @@ describe("v0.8.1 interactive QUICK_OPS mode, pre-existing WIP git baseline exclu
 				JSON.stringify(seenRequests[1]),
 				/adversarial_check is disabled for direct operational\/interactive requests/,
 			);
+		} finally {
+			server.close();
+			fs.rmSync(wsDir, { recursive: true, force: true });
+			fs.rmSync(agDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("v0.8.2 HTML/UI design phase detection, LAN IP matching, and read-only bash exit-code immunity", () => {
+	it("matches LAN Basalt endpoints, extracts payload user prompts, and classifies HTML/CSS design into CREATIVE_DESIGN", () => {
+		const lanCustomModel = {
+			id: "strata",
+			name: "Local LAN Server",
+			api: "openai-completions",
+			provider: "lan-server",
+			baseUrl: "http://192.168.1.73:8080/v1",
+			input: ["text", "image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			reasoning: true,
+			contextWindow: 163840,
+			maxTokens: 49152,
+		} as any;
+		assert.equal(shouldApplyTokenGuard(lanCustomModel, false), true);
+		assert.equal(isQuickOperationalPrompt("design an html page and preview it in browser"), false);
+		assert.equal(inferFallbackExecutionPhase("create an html design for our product landing page", ""), "CREATIVE_DESIGN");
+		assert.equal(
+			inferFallbackExecutionPhase("work on the project", "Started authoring visual/UI file `index.html` (domain bucket: visual_ext)"),
+			"CREATIVE_DESIGN",
+		);
+		assert.equal(
+			extractLatestUserPromptFromPayload({
+				messages: [
+					{ role: "user", content: "create an html design for our dashboard" },
+					{
+						role: "user",
+						content: [{ type: "text", text: "Attached image(s) from tool result:" }],
+					},
+				],
+			}),
+			"create an html design for our dashboard",
+		);
+	});
+
+	it("keeps CREATIVE_DESIGN (temp=1.0) on HTML design tasks even when read-only grep/ls bash commands exit non-zero", async () => {
+		const pkgRoot = path.resolve(import.meta.dirname, "..");
+		const piBin = path.join(pkgRoot, "node_modules", ".bin", "pi");
+		const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-html-ws-"));
+		const agDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-html-ag-"));
+
+		const mainPayloads: Array<Record<string, unknown>> = [];
+		let mainStep = 0;
+
+		const buildSseToolCall = (id: string, name: string, argsObj: Record<string, unknown>) => {
+			const chunks = [
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "strata",
+					choices: [
+						{
+							index: 0,
+							delta: {
+								role: "assistant",
+								content: null,
+								tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(argsObj) } }],
+							},
+							finish_reason: null,
+						},
+					],
+				},
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "strata",
+					choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+					usage: { prompt_tokens: 70, completion_tokens: 15, total_tokens: 85 },
+				},
+			];
+			return `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`;
+		};
+
+		const buildSseText = (id: string, text: string) => {
+			const chunks = [
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "strata",
+					choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
+				},
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "strata",
+					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+					usage: { prompt_tokens: 70, completion_tokens: 10, total_tokens: 80 },
+				},
+			];
+			return `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`;
+		};
+
+		const server = http.createServer((req, res) => {
+			let body = "";
+			req.on("data", (c) => {
+				body += c;
+			});
+			req.on("end", () => {
+				const parsed = JSON.parse(body) as Record<string, unknown>;
+				const msgsJson = JSON.stringify(parsed.messages ?? []);
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				if (msgsJson.includes("execution-phase controller")) {
+					res.end(buildSseText("judge_html", "PHASE: CREATIVE_DESIGN"));
+					return;
+				}
+				mainPayloads.push(parsed);
+				const step = mainStep++;
+				if (step === 0) {
+					// Read-only grep that exits with code 1 (no matches yet!) -> MUST NOT drop out of CREATIVE_DESIGN!
+					res.end(buildSseToolCall("tc_grep", "bash", { command: "grep -q nonexistent_class index.html" }));
+				} else if (step === 1) {
+					res.end(
+						buildSseToolCall("tc_html", "write", {
+							path: "index.html",
+							content: "<!doctype html><html><body><h1>Design</h1></body></html>\n",
+						}),
+					);
+				} else {
+					res.end(buildSseText("done", "Created HTML design."));
+				}
+			});
+		});
+
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+		try {
+			const addr = server.address();
+			assert.ok(addr && typeof addr === "object");
+			fs.writeFileSync(
+				path.join(agDir, "models.json"),
+				JSON.stringify({
+					providers: {
+						lan: {
+							baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+							api: "openai-completions",
+							apiKey: "local",
+							models: [
+								{
+									id: "strata",
+									name: "Custom LAN Model",
+									reasoning: true,
+									input: ["text"],
+									contextWindow: 163840,
+									maxTokens: 49152,
+								},
+							],
+						},
+					},
+				}),
+				"utf8",
+			);
+			fs.writeFileSync(path.join(agDir, "settings.json"), JSON.stringify({ packages: [pkgRoot] }), "utf8");
+
+			const exitCode = await new Promise<number | null>((resolve, reject) => {
+				const child = spawn(
+					piBin,
+					[
+						"--agent-dir",
+						agDir,
+						"--no-session",
+						"--provider",
+						"lan",
+						"--model",
+						"strata",
+						"--thinking",
+						"high",
+						"--mode",
+						"json",
+						"-p",
+						"Create an HTML design for a modern dark-mode portfolio page.",
+					],
+					{
+						cwd: wsDir,
+						stdio: ["ignore", "pipe", "pipe"],
+						env: { ...process.env, QWEN_BOOST_NO_VERIFY_GUARD: "1" },
+					},
+				);
+				child.on("error", reject);
+				child.on("close", (code) => resolve(code));
+			});
+
+			assert.equal(exitCode, 0);
+			assert.equal(mainPayloads.length, 3);
+			// Every turn stays in CREATIVE_DESIGN (temperature = 1.0), even after read-only `grep` exited 1!
+			assert.equal(mainPayloads[0]?.temperature, 1.0);
+			assert.equal(mainPayloads[1]?.temperature, 1.0);
+			assert.equal(mainPayloads[2]?.temperature, 1.0);
 		} finally {
 			server.close();
 			fs.rmSync(wsDir, { recursive: true, force: true });

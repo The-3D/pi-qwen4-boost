@@ -1,5 +1,5 @@
 /**
- * pi-qwen4-boost (v0.8.1)
+ * pi-qwen4-boost (v0.8.2)
  *
  * General reasoning & software-engineering accuracy booster for Qwen4-35B-A3B
  * and compact-active MoE reasoning models in @earendil-works/pi-coding-agent.
@@ -138,7 +138,7 @@ const TS_TYPECHECK_CMD_RE =
 	/\btsc\b.*--noEmit\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:typecheck|type-check|check-types|build)\b/;
 
 const TARGET_MODEL_HINT_RE =
-	/\b(?:qwen|qwq|basalt|deepseek-r1|glm-4|minimax|kimi)\b|127\.0\.0\.1|localhost|0\.0\.0\.0/i;
+	/\b(?:qwen|qwq|basalt|deepseek-r1|glm-4|minimax|kimi)\b|127\.0\.0\.1|localhost|0\.0\.0\.0|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|\.local\b/i;
 
 const DEFAULT_BASH_TIMEOUT_SEC = 90;
 const MAX_BASH_TIMEOUT_SEC = 180;
@@ -189,8 +189,8 @@ export const PHASE_PROFILES: Record<ExecutionPhase, PhaseProfile> = {
 const PHASE_CLASSIFIER_SYSTEM_PROMPT =
 	"You are a dynamic sampling-temperature and execution-phase controller for an autonomous software & design agent.\n" +
 	"Classify the agent's IMMEDIATE next work phase into EXACTLY ONE of:\n" +
-	"- QUICK_OPS: Direct operational, conversational, or lightweight interactive requests — opening/viewing a web page, URL, browser, or app, starting/stopping a dev server, running git/CLI commands, inspecting files/logs/status, answering a question, or making a quick trivial tweak.\n" +
-	"- CREATIVE_DESIGN: Authoring or styling Frontend UI/UX, CSS/animations/layout, 3D modeling/procedural geometry/flora, GLSL/WGSL shaders, lighting, color palettes, Canvas/SVG/game visuals, or interactive visual polish.\n" +
+	"- QUICK_OPS: Direct operational, conversational, or lightweight interactive requests — opening/viewing an existing web page, URL, browser, or app, starting/stopping a dev server, running git/CLI commands, inspecting files/logs/status, or answering a quick question (NOT designing or building new HTML/UI/code).\n" +
+	"- CREATIVE_DESIGN: Designing, authoring, or styling HTML pages, Frontend UI/UX, CSS/Tailwind/animations/layout, landing pages, web components, 3D modeling/procedural geometry/flora, GLSL/WGSL shaders, lighting, color palettes, Canvas/SVG/game visuals, or interactive visual polish.\n" +
 	"- ARCHITECT: Initial greenfield multi-file system scaffolding & high-level software architecture when non-visual.\n" +
 	"- PRECISION_CODE: Deterministic algorithms, math/combinatorics, parsers/compilers, backend APIs/databases, binary file encoders (PNG/GLB/CRC/zlib), smart contracts, CLI/systems logic, or writing unit tests.\n" +
 	"- DEBUG_AUDIT: Fixing a bug/regression, resolving compile/runtime/shader/test failures, security vulnerability auditing, or edge-case hardening.\n" +
@@ -216,7 +216,7 @@ export function isQuickOperationalPrompt(prompt: string): boolean {
 	const trimmed = prompt.trim();
 	if (!trimmed || trimmed.length > 260 || trimmed.includes("\n```")) return false;
 	if (
-		/\b(?:implement|build|create|scaffold|refactor|fix\s+(?:the\s+)?bug|solve|prove|calculate|derive|algorithm|shader|component|endpoint|migration|regression|test\s+suite)\b/i.test(
+		/\b(?:implement|build|create|design|redesign|style|restyle|mockup|layout|html|css|tailwind|landing\s+page|ui|ux|scaffold|refactor|fix\s+(?:the\s+)?bug|solve|prove|calculate|derive|algorithm|shader|component|endpoint|migration|regression|test\s+suite)\b/i.test(
 			trimmed,
 		)
 	) {
@@ -225,6 +225,63 @@ export function isQuickOperationalPrompt(prompt: string): boolean {
 	return /\b(?:open|launch|view|preview|show|start|stop|restart|kill|serve|run|browse|visit|commit|push|pull|status)\b[\s\S]{0,80}\b(?:page|webpage|website|site|browser|url|localhost|port|server|app|preview|dev|vite|git|repo|branch|changes|it)\b/i.test(
 		trimmed,
 	);
+}
+
+export function inferFallbackExecutionPhase(
+	userPrompt: string,
+	activitySummary: string,
+	fallbackPhase: ExecutionPhase = "PRECISION_CODE",
+): ExecutionPhase {
+	const combined = `${activitySummary}\n${userPrompt}`;
+	if (/\bdomain bucket:\s*test\b/i.test(activitySummary)) {
+		return "PRECISION_CODE";
+	}
+	if (
+		/\bdomain bucket:\s*visual_ext\b/i.test(activitySummary) ||
+		/\b(?:html\s+design|web\s*page\s+design|landing\s+page|frontend|ui\/ux|ui\s+design|visual\s+design|stylesheet|css|tailwind|glassmorphism|typography|color\s+palette|animation|hero\s+section|three\.?js|webgl|canvas|svg|glsl|wgsl|shader|3d\s+scene|3d\s+terrain)\b/i.test(
+			combined,
+		)
+	) {
+		return "CREATIVE_DESIGN";
+	}
+	if (/\b(?:stack\s*trace|traceback|segfault|typeerror|referenceerror|syntaxerror|fix\s+(?:the\s+)?bug|regression)\b/i.test(combined)) {
+		return "DEBUG_AUDIT";
+	}
+	return fallbackPhase;
+}
+
+export function extractLatestUserPromptFromPayload(payload: Record<string, unknown>): string {
+	const messages = payload.messages;
+	if (!Array.isArray(messages)) return "";
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const msg = messages[i];
+		if (!msg || typeof msg !== "object") continue;
+		const rec = msg as Record<string, unknown>;
+		if (rec.role !== "user") continue;
+		if (typeof rec.content === "string") {
+			const t = rec.content.trim();
+			if (t && !/^Attached image\(s\) from tool result/i.test(t) && !/^\[Negative-Path|^\[Post-Audit|^\[Quick Compile/i.test(t)) {
+				return t;
+			}
+		} else if (Array.isArray(rec.content)) {
+			const texts: string[] = [];
+			for (const part of rec.content) {
+				if (part && typeof part === "object" && (part as Record<string, unknown>).type === "text") {
+					const txt = String((part as Record<string, unknown>).text ?? "").trim();
+					if (txt) texts.push(txt);
+				}
+			}
+			const joined = texts.join("\n").trim();
+			if (
+				joined &&
+				!/^Attached image\(s\) from tool result/i.test(joined) &&
+				!/^\[Negative-Path|^\[Post-Audit|^\[Quick Compile/i.test(joined)
+			) {
+				return joined;
+			}
+		}
+	}
+	return "";
 }
 
 export function computeFileDomainBucket(relPath: string): string {
@@ -2253,22 +2310,24 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		}
 	};
 
-	const triggerErrorOverridePhase = (trigger: string, reason: string): void => {
+	const triggerErrorOverridePhase = (trigger: string, reason: string, ctx?: ExtensionContext): void => {
 		const prev = runState.currentPhase;
 		runState.errorOverrideActive = true;
 		runState.currentPhase = "DEBUG_AUDIT";
 		if (prev !== "DEBUG_AUDIT") {
 			appendPhaseLog(trigger, prev, "DEBUG_AUDIT", reason);
+			if (ctx) updateFooterStatus(ctx);
 		}
 	};
 
-	const clearErrorOverridePhase = (trigger: string, reason: string): void => {
+	const clearErrorOverridePhase = (trigger: string, reason: string, ctx?: ExtensionContext): void => {
 		if (!runState.errorOverrideActive) return;
 		const prev = runState.currentPhase;
 		runState.errorOverrideActive = false;
 		runState.currentPhase = runState.lastModelSelectedPhase;
 		if (prev !== runState.currentPhase) {
 			appendPhaseLog(trigger, prev, runState.currentPhase, reason);
+			if (ctx) updateFooterStatus(ctx);
 		}
 	};
 
@@ -2278,14 +2337,10 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		activitySummary: string,
 		fallbackPhase: ExecutionPhase,
 	): Promise<ExecutionPhase> => {
+		const smartFallback = inferFallbackExecutionPhase(userPrompt, activitySummary, fallbackPhase);
 		const model = ctx.model;
-		if (
-			!model ||
-			!isPhaseJudgeEnabled() ||
-			!shouldApplyTokenGuard(model, config.forceAllModels) ||
-			typeof ctx.modelRegistry?.streamSimple !== "function"
-		) {
-			return fallbackPhase;
+		if (!model || !isPhaseJudgeEnabled() || !shouldApplyTokenGuard(model, config.forceAllModels)) {
+			return smartFallback;
 		}
 
 		const boundedPrompt =
@@ -2296,46 +2351,96 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			? `Task Specification:\n${boundedPrompt}\n\nCurrent Active Work / Module Shift:\n${activitySummary}\n\nClassify the IMMEDIATE next execution phase.`
 			: `Task Specification:\n${boundedPrompt}\n\nClassify the initial execution phase for this task.`;
 
-		try {
-			const msg = await ctx.modelRegistry
-				.streamSimple(
-					model,
-					{
-						systemPrompt: PHASE_CLASSIFIER_SYSTEM_PROMPT,
-						messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
-					},
-					{
-						temperature: 0,
-						maxTokens: 320,
-						reasoning: model.reasoning ? "low" : undefined,
-						signal: AbortSignal.timeout(6000),
-					},
-				)
-				.result();
+		if (typeof ctx.modelRegistry?.streamSimple === "function") {
+			try {
+				const msg = await ctx.modelRegistry
+					.streamSimple(
+						model,
+						{
+							systemPrompt: PHASE_CLASSIFIER_SYSTEM_PROMPT,
+							messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
+						},
+						{
+							temperature: 0,
+							maxTokens: 320,
+							reasoning: model.reasoning ? "low" : undefined,
+							signal: AbortSignal.timeout(6000),
+						},
+					)
+					.result();
 
-			const visibleText = extractAssistantText(msg);
-			let parsed = parseExecutionPhase(visibleText);
-			if (!parsed) {
-				const thinkingText = msg.content
-					.filter((b): b is { type: "thinking"; thinking: string } => b.type === "thinking")
-					.map((b) => b.thinking)
-					.join("\n");
-				parsed = parseExecutionPhase(thinkingText, { requireTag: true });
+				const visibleText = extractAssistantText(msg);
+				let parsed = parseExecutionPhase(visibleText);
+				if (!parsed) {
+					const thinkingText = msg.content
+						.filter((b): b is { type: "thinking"; thinking: string } => b.type === "thinking")
+						.map((b) => b.thinking)
+						.join("\n");
+					parsed = parseExecutionPhase(thinkingText, { requireTag: true });
+				}
+				if (msg.usage) {
+					pi.appendUsage({
+						kind: "qwen4-boost-phase-judge",
+						provider: msg.provider,
+						model: msg.model,
+						usage: msg.usage,
+						note: `phase=${parsed ?? smartFallback}`,
+					});
+				}
+				if (parsed) return parsed;
+			} catch {
+				// Fall through to direct OpenAI-compatible HTTP check or smartFallback
 			}
-			const resolved = parsed ?? fallbackPhase;
-			if (msg.usage) {
-				pi.appendUsage({
-					kind: "qwen4-boost-phase-judge",
-					provider: msg.provider,
-					model: msg.model,
-					usage: msg.usage,
-					note: `phase=${resolved}`,
-				});
-			}
-			return resolved;
-		} catch {
-			return fallbackPhase;
 		}
+
+		// Direct OpenAI-compatible HTTP fallback (covers older `pi` versions lacking `modelRegistry.streamSimple`
+		// or custom local/LAN OpenAI endpoints without auth-store entries)
+		if (model.api === "openai-completions" && typeof model.baseUrl === "string" && /^https?:\/\//i.test(model.baseUrl)) {
+			try {
+				let headers: Record<string, string> = { "Content-Type": "application/json" };
+				const authRes = await ctx.modelRegistry?.getApiKeyAndHeaders?.(model).catch(() => undefined);
+				if (authRes && authRes.ok) {
+					if (authRes.headers) {
+						for (const [hk, hv] of Object.entries(authRes.headers)) {
+							if (typeof hv === "string") headers[hk] = hv;
+						}
+					}
+					if (authRes.apiKey && !headers.Authorization) {
+						headers.Authorization = `Bearer ${authRes.apiKey}`;
+					}
+				}
+				const url = `${model.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+				const resp = await fetch(url, {
+					method: "POST",
+					headers,
+					body: JSON.stringify({
+						model: model.id,
+						messages: [
+							{ role: "system", content: PHASE_CLASSIFIER_SYSTEM_PROMPT },
+							{ role: "user", content: userContent },
+						],
+						temperature: 0,
+						max_completion_tokens: 320,
+						...(model.reasoning ? { reasoning_effort: "low" } : {}),
+					}),
+					signal: AbortSignal.timeout(5000),
+				});
+				if (resp.ok) {
+					const data = (await resp.json()) as {
+						choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
+					};
+					const msgObj = data.choices?.[0]?.message;
+					const parsed =
+						parseExecutionPhase(msgObj?.content ?? "") ??
+						parseExecutionPhase(msgObj?.reasoning_content ?? "", { requireTag: true });
+					if (parsed) return parsed;
+				}
+			} catch {
+				// Fall through to deterministic domain heuristic
+			}
+		}
+
+		return smartFallback;
 	};
 
 	// -------------------------------------------------------------------------
@@ -2345,6 +2450,41 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		if (!isBoostEnabled() || (!config.tokenGuard && !config.tempGuard)) return undefined;
 		if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) {
 			return undefined;
+		}
+		const payloadRec = event.payload as Record<string, unknown>;
+
+		// Catch mid-session user steering messages, `/reload` mid-session, or older `pi` versions where
+		// `before_agent_start` did not populate `activeUserPrompt` before the first LLM request!
+		const latestPayloadPrompt = extractLatestUserPromptFromPayload(payloadRec);
+		if (
+			latestPayloadPrompt &&
+			isPhaseJudgeEnabled() &&
+			(!runState.activeUserPrompt ||
+				(latestPayloadPrompt !== runState.activeUserPrompt && !runState.errorOverrideActive))
+		) {
+			const isNewSteeringPrompt =
+				Boolean(runState.activeUserPrompt) && latestPayloadPrompt !== runState.activeUserPrompt;
+			runState.activeUserPrompt = latestPayloadPrompt;
+			if (runState.phaseJudgeCallCount === 0 || isNewSteeringPrompt) {
+				const prev = runState.currentPhase;
+				if (isQuickOperationalPrompt(latestPayloadPrompt)) {
+					runState.lastModelSelectedPhase = "QUICK_OPS";
+					runState.currentPhase = "QUICK_OPS";
+					appendPhaseLog("payload_fast_ops", prev, "QUICK_OPS", "Operational user message in payload");
+				} else if (runState.phaseJudgeCallCount < MAX_PHASE_JUDGE_CALLS) {
+					runState.phaseJudgeCallCount += 1;
+					const classified = await classifyExecutionPhaseWithModel(
+						ctx,
+						latestPayloadPrompt,
+						"",
+						runState.lastModelSelectedPhase,
+					);
+					runState.lastModelSelectedPhase = classified;
+					runState.currentPhase = classified;
+					appendPhaseLog("payload_turn_judge", prev, classified, "Classified latest user prompt from payload");
+				}
+				updateFooterStatus(ctx);
+			}
 		}
 
 		if (
@@ -2373,6 +2513,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				runState.currentPhase = nextPhase;
 			}
 			appendPhaseLog("module_shift_judge", prev, runState.currentPhase, reason);
+			updateFooterStatus(ctx);
 		}
 
 		const usageTokens = ctx.getContextUsage?.()?.tokens ?? null;
@@ -2463,8 +2604,13 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	// auto-retry, and `agent_before_settle` continuation).
 	pi.on("before_agent_start", async (event, ctx) => {
 		resetPerRunVerificationState(runState, ctx.cwd);
-		if (event.messageType === "user" && typeof event.prompt === "string" && event.prompt.trim()) {
-			runState.activeUserPrompt = event.prompt.trim();
+		const evAny = event as { messageType?: string; prompt?: unknown };
+		if (
+			(evAny.messageType === undefined || evAny.messageType === "user") &&
+			typeof evAny.prompt === "string" &&
+			evAny.prompt.trim()
+		) {
+			runState.activeUserPrompt = evAny.prompt.trim();
 		}
 		if (!isBoostEnabled()) return;
 
@@ -2572,9 +2718,12 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			}
 		}
 
-		// Append actionable recovery diagnostic when a `bash` command hits timeout, and engage DEBUG_AUDIT on bash failure
+		// Append actionable recovery diagnostic when a `bash` command hits timeout, and engage DEBUG_AUDIT only on non-readonly verification/build bash failures
 		if (event.toolName === "bash" && event.isError) {
-			triggerErrorOverridePhase("bash_error", "Bash command exited with error");
+			const errBashCmd = typeof event.input?.command === "string" ? event.input.command : "";
+			if (!errBashCmd || isVerificationBashCommand(errBashCmd)) {
+				triggerErrorOverridePhase("bash_error", "Bash verification/build command exited with error", ctx);
+			}
 			const firstText = event.content?.find((b) => b.type === "text");
 			if (
 				firstText &&
@@ -2635,7 +2784,12 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					const domainBucket = computeFileDomainBucket(normRel || rawPath);
 					if (!runState.lastClassifiedDomainBucket) {
 						runState.lastClassifiedDomainBucket = domainBucket;
-						runState.domainBucketPhaseCache.set(domainBucket, runState.lastModelSelectedPhase);
+						if (domainBucket === "visual_ext" && runState.lastModelSelectedPhase === "PRECISION_CODE") {
+							const recentDirty = Array.from(runState.dirtyCodeFiles).slice(-6).join(", ");
+							runState.pendingPhaseReevalReason = `Started authoring visual/UI file \`${normRel || rawPath}\` (domain bucket: ${domainBucket}; recent modified files: ${recentDirty})`;
+						} else {
+							runState.domainBucketPhaseCache.set(domainBucket, runState.lastModelSelectedPhase);
+						}
 					} else if (domainBucket !== runState.lastClassifiedDomainBucket) {
 						runState.lastClassifiedDomainBucket = domainBucket;
 						const cachedBucketPhase = runState.domainBucketPhaseCache.get(domainBucket);
@@ -2651,6 +2805,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 									cachedBucketPhase,
 									`Returned to previously classified domain bucket ${domainBucket} (${normRel || rawPath})`,
 								);
+								updateFooterStatus(ctx);
 							}
 						} else {
 							const recentDirty = Array.from(runState.dirtyCodeFiles).slice(-6).join(", ");
@@ -2728,6 +2883,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 						triggerErrorOverridePhase(
 							"verify_probe_failure",
 							`verify_probe(${details?.runtime ?? "unknown"}) reported failure/errors`,
+							ctx,
 						);
 					} else if (details?.exitCode === 0) {
 						runState.verifiedSinceLastEdit = true;
@@ -2740,7 +2896,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 						if (details.typecheckClean) {
 							runState.tsTypecheckPending = false;
 						}
-						clearErrorOverridePhase("verify_probe_clean", "Clean verify_probe passed");
+						clearErrorOverridePhase("verify_probe_clean", "Clean verify_probe passed", ctx);
 					}
 				} else if (event.toolName === "adversarial_check" && !event.isError) {
 					const details = event.details as { mode?: string; confirmedDefect?: boolean } | undefined;
@@ -2751,9 +2907,9 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 						runState.editCountsByFile.clear();
 					}
 					if (details?.confirmedDefect === true) {
-						triggerErrorOverridePhase("adversarial_confirmed_defect", "adversarial_check confirmed a defect");
+						triggerErrorOverridePhase("adversarial_confirmed_defect", "adversarial_check confirmed a defect", ctx);
 					} else if (details?.confirmedDefect === false) {
-						clearErrorOverridePhase("adversarial_clean", "adversarial_check verified clean");
+						clearErrorOverridePhase("adversarial_clean", "adversarial_check verified clean", ctx);
 					}
 				} else if (event.toolName === "bash" && !event.isError) {
 					let ranCleanVerification = false;
@@ -2775,7 +2931,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 						ranCleanVerification = true;
 					}
 					if (ranCleanVerification) {
-						clearErrorOverridePhase("bash_verify_clean", "Clean bash verification/test passed");
+						clearErrorOverridePhase("bash_verify_clean", "Clean bash verification/test passed", ctx);
 					}
 				}
 			}
@@ -2820,6 +2976,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		triggerErrorOverridePhase(
 			"settlement_gate_block",
 			`Settlement gate blocked (${gate.missingReasons.join(", ")})`,
+			ctx,
 		);
 		return {
 			continue: true,
@@ -3320,7 +3477,11 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	// -------------------------------------------------------------------------
 	const updateFooterStatus = (ctx: ExtensionContext) => {
 		if (!ctx.hasUI) return;
-		const phaseSuffix = isPhaseJudgeEnabled() ? `:${runState.currentPhase}` : "";
+		const guardActive = shouldApplyTokenGuard(ctx.model, config.forceAllModels);
+		const phaseSuffix =
+			isPhaseJudgeEnabled() && guardActive
+				? `:${runState.currentPhase}@${PHASE_PROFILES[runState.currentPhase].temperature}`
+				: "";
 		ctx.ui.setStatus("qwen4-boost", isBoostEnabled() ? `qwen4-boost:on${phaseSuffix}` : undefined);
 	};
 
@@ -3363,7 +3524,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				? PHASE_PROFILES[runState.currentPhase].temperature
 				: config.codingTemperature;
 			ctx.ui.notify(
-				`pi-qwen4-boost v0.8.1: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
+				`pi-qwen4-boost v0.8.2: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
 				"info",
 			);
 		},
