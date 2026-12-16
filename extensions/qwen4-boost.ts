@@ -1,17 +1,18 @@
 /**
- * pi-qwen4-boost (v0.8.3)
+ * pi-qwen4-boost (v0.9.0)
  *
  * General reasoning & software-engineering accuracy booster for Qwen4-35B-A3B
  * and compact-active MoE reasoning models in @earendil-works/pi-coding-agent.
  *
  * Capabilities:
- * 1. Model-Driven Dynamic Execution Phase & Temperature Controller (`before_agent_start` /
- *    `before_provider_request` / `tool_result`): queries the active model out-of-band at Turn 0
- *    and module-boundary shifts to select `CREATIVE_DESIGN` (`temp=1.0`, `49k` `max_tokens`,
- *    anti-thrash paused on clean state), `ARCHITECT` (`temp=0.85`), `PRECISION_CODE` (`temp=0.6`,
- *    `32k` iterative pacing), or `DEBUG_AUDIT` (`temp=0.5`, `0ms` automatic override on errors
- *    with automatic recovery on clean probes), plus KV-prefix-cache-aligned watermark pruning
- *    of older tool-result screenshots (`MAX_ACTIVE_TOOL_IMAGES = 10 -> 4`).
+ * 1. Zero-Heuristic Context-Aware Execution Phase & Temperature Router (`before_provider_request` /
+ *    `tool_result`): extracts a compact multi-turn conversation & tool-activity digest directly from
+ *    `payload.messages` and queries the active model out-of-band on new user turns and genuine authoring
+ *    transitions to select `CREATIVE_DESIGN` (`temp=1.0`), `ARCHITECT` (`temp=0.85`),
+ *    `PRECISION_CODE` (`temp=0.6`), or `DEBUG_AUDIT` (`temp=0.5`, `0ms` automatic override on hard
+ *    build/test/probe errors with automatic recovery on clean verification) — with constant
+ *    KV-prefix-cache-safe system guidelines, uniform `49k` headroom-clamped output token budgets,
+ *    and KV-aligned watermark pruning of older tool screenshots (`MAX_ACTIVE_TOOL_IMAGES = 10 -> 4`).
  * 2. Runaway `bash` Timeout & Child-Worker Memory Guard (`tool_call`): injects a
  *    safe per-command timeout (`90s` default, `180s` cap) so infinite loops cannot
  *    consume entire task budgets, and caps unscoped Jest/Vitest/thread pools (`--maxWorkers=2`)
@@ -52,7 +53,6 @@ interface BoostRuntimeConfig {
 }
 
 export type ExecutionPhase =
-	| "QUICK_OPS"
 	| "CREATIVE_DESIGN"
 	| "ARCHITECT"
 	| "PRECISION_CODE"
@@ -60,11 +60,16 @@ export type ExecutionPhase =
 
 export interface PhaseProfile {
 	temperature: number;
-	unboundedXHigh: boolean;
 	pauseAntiThrashOnCleanState: boolean;
-	lightweightTurn0Prompt: boolean;
-	skipTurn0Guidelines?: boolean;
-	skipSettlementGate?: boolean;
+}
+
+export interface SessionTranscriptDigest {
+	userTurnCount: number;
+	latestUserPrompt: string;
+	userTurnFingerprint: string;
+	currentTurnToolCalls: number;
+	currentTurnWriteCalls: number;
+	formattedDigest: string;
 }
 
 export interface PerRunVerificationState {
@@ -101,8 +106,11 @@ export interface PerRunVerificationState {
 	currentPhase: ExecutionPhase;
 	lastModelSelectedPhase: ExecutionPhase;
 	errorOverrideActive: boolean;
-	lastClassifiedDomainBucket: string;
-	domainBucketPhaseCache: Map<string, ExecutionPhase>;
+	lastJudgedUserTurnFingerprint: string;
+	lastActiveWriteFile: string;
+	pendingMemoFile: string;
+	filePhaseMemo: Map<string, ExecutionPhase>;
+	nonWriteToolsSincePromptStart: number;
 	pendingPhaseReevalReason: string;
 	phaseJudgeCallCount: number;
 	imagePruneWatermark: number;
@@ -146,157 +154,431 @@ const DEFAULT_CODING_TEMPERATURE = 0.6;
 const CONTEXT_HEADROOM_SAFETY_TOKENS = 2048;
 const MIN_HEADROOM_CLAMP_TOKENS = 8192;
 const READONLY_PINGPONG_WINDOW = 8;
-const MAX_PHASE_JUDGE_CALLS = 12;
+const MAX_PHASE_JUDGE_CALLS = 8;
 const MAX_ACTIVE_TOOL_IMAGES = 10;
 const KEEP_RECENT_TOOL_IMAGES = 4;
 const DEFAULT_MAX_ADVERSARIAL_PER_PROMPT = 1;
 
 export const PHASE_PROFILES: Record<ExecutionPhase, PhaseProfile> = {
-	QUICK_OPS: {
-		temperature: DEFAULT_CODING_TEMPERATURE,
-		unboundedXHigh: false,
-		pauseAntiThrashOnCleanState: true,
-		lightweightTurn0Prompt: true,
-		skipTurn0Guidelines: true,
-		skipSettlementGate: true,
-	},
 	CREATIVE_DESIGN: {
 		temperature: 1.0,
-		unboundedXHigh: true,
 		pauseAntiThrashOnCleanState: true,
-		lightweightTurn0Prompt: true,
 	},
 	ARCHITECT: {
 		temperature: 0.85,
-		unboundedXHigh: true,
 		pauseAntiThrashOnCleanState: true,
-		lightweightTurn0Prompt: true,
 	},
 	PRECISION_CODE: {
 		temperature: DEFAULT_CODING_TEMPERATURE,
-		unboundedXHigh: false,
 		pauseAntiThrashOnCleanState: false,
-		lightweightTurn0Prompt: false,
 	},
 	DEBUG_AUDIT: {
 		temperature: 0.5,
-		unboundedXHigh: false,
 		pauseAntiThrashOnCleanState: false,
-		lightweightTurn0Prompt: false,
 	},
 };
 
 export const PHASE_CLASSIFIER_SYSTEM_PROMPT =
-	"You are a dynamic sampling-temperature and execution-phase controller for an autonomous software & design agent.\n" +
-	"Classify the agent's IMMEDIATE next work phase into EXACTLY ONE of:\n" +
-	"- QUICK_OPS: ONLY trivial operational errands — opening/launching a URL or browser window, starting/stopping a local dev server, running git commit/push/status, checking ports/processes, or answering a short conversational greeting/fact (NEVER use QUICK_OPS for reviewing code/work, auditing, debugging, coding, or design).\n" +
-	"- CREATIVE_DESIGN: Designing, authoring, or styling HTML pages, Frontend UI/UX, CSS/Tailwind/animations/layout, landing pages, web components, 3D modeling/procedural geometry/flora, GLSL/WGSL shaders, lighting, color palettes, Canvas/SVG/game visuals, or interactive visual polish.\n" +
-	"- ARCHITECT: Initial greenfield multi-file system scaffolding & high-level software architecture when non-visual.\n" +
-	"- PRECISION_CODE: Deterministic algorithms, math/combinatorics, parsers/compilers, backend APIs/databases, binary file encoders (PNG/GLB/CRC/zlib), smart contracts, CLI/systems logic, or writing unit tests.\n" +
-	"- DEBUG_AUDIT: Code review, work/PR/diff/design review & critique (including reviewing or verifying work already done in the session or by another model), hunting for bugs/regressions/edge cases, resolving compile/runtime/shader/test failures, security vulnerability auditing, or edge-case hardening.\n" +
-	"Reply with ONLY one line: PHASE: <QUICK_OPS|CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT>";
+	"You are a context-aware sampling-temperature and execution-phase controller for an autonomous software & design agent.\n" +
+	"Given the multi-turn conversation digest and current tool activity, select the optimal posture for the agent's IMMEDIATE next generation from EXACTLY ONE of:\n" +
+	"- CREATIVE_DESIGN: Actively authoring, styling, or iterating on visual/creative artifacts — HTML/CSS/Tailwind pages, frontend UI/UX layouts, animations, typography/color palettes, 3D modeling/scenes/procedural assets, GLSL/WGSL shaders, Canvas/SVG/WebGL graphics, game feel, or creative design exploration. (When the latest prompt is stateful — e.g. 'continue building', 'do option 2', 'make it cleaner' — resolve what is being built from the preceding turns in the digest.)\n" +
+	"- ARCHITECT: Greenfield multi-file system architecture, high-level project scaffolding, or open-ended structural planning before implementation when primarily non-visual.\n" +
+	"- PRECISION_CODE: Deterministic software engineering & operational execution — algorithms, data structures, math/combinatorics, backend APIs/databases, parsers/compilers, binary/file format encoders & serializers, smart contracts, state/business logic, writing unit/integration tests, OR operational shell/git/dev-server/browser-launch commands (e.g. opening, serving, or previewing an existing page/app without authoring visual design).\n" +
+	"- DEBUG_AUDIT: Code review, work/PR/diff/design critique & auditing (including reviewing work already done earlier in the session or by another model), hunting for bugs/regressions/edge cases, resolving compile/type/runtime/shader/test failures, or security vulnerability analysis.\n" +
+	"Base your choice strictly on what the agent is about to DO NEXT: if an Activity Transition Trigger indicates the agent just shifted to authoring a specific module/file inside a larger task, classify that active module's work; if a previous turn reviewed work in DEBUG_AUDIT and the user now says 'continue building', classify the resumed domain.\n" +
+	"Reply with ONLY one line: PHASE: <CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT>";
 
 export function parseExecutionPhase(raw: string, options: { requireTag?: boolean } = {}): ExecutionPhase | null {
 	if (!raw) return null;
-	const taggedRe = /\bPHASE\s*:\s*(QUICK_OPS|CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT)\b/gi;
+	const taggedRe = /\bPHASE\s*:\s*(CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT)\b/gi;
 	let last: ExecutionPhase | null = null;
 	let m: RegExpExecArray | null;
 	while ((m = taggedRe.exec(raw)) !== null) {
 		last = m[1]!.toUpperCase() as ExecutionPhase;
 	}
 	if (last || options.requireTag) return last;
-	const bareRe = /\b(QUICK_OPS|CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT)\b/gi;
+	const bareRe = /\b(CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT)\b/gi;
 	while ((m = bareRe.exec(raw)) !== null) {
 		last = m[1]!.toUpperCase() as ExecutionPhase;
 	}
 	return last;
 }
 
-export function isQuickOperationalPrompt(prompt: string): boolean {
-	const trimmed = prompt.trim();
-	if (!trimmed || trimmed.length > 260 || trimmed.includes("\n```")) return false;
-	if (
-		/\b(?:review|audit|critique|verify|inspect|analyze|evaluate|validate|check\s+(?:the\s+|my\s+|this\s+|previous\s+)?(?:work|code|implementation|changes|diff|pr|patch|design|logic)|bug|defect|issue|broken|wrong|implement|build|create|design|redesign|style|restyle|mockup|layout|html|css|tailwind|landing\s+page|ui|ux|scaffold|refactor|fix\s+(?:the\s+)?bug|solve|prove|calculate|derive|algorithm|shader|component|endpoint|migration|regression|test\s+suite)\b/i.test(
-			trimmed,
-		)
-	) {
-		return false;
-	}
-	return /\b(?:open|launch|view|preview|show|start|stop|restart|kill|serve|run|browse|visit|commit|push|pull|status)\b[\s\S]{0,80}\b(?:page|webpage|website|site|browser|url|localhost|port|server|app|preview|dev|vite|git|repo|branch|changes|it)\b/i.test(
-		trimmed,
-	);
+const SYNTHETIC_USER_MESSAGE_RE =
+	/^(?:Attached image\(s\) from tool result|\[Earlier tool screenshot omitted|\[Negative-Path & Specification Gate\]|\[Post-Audit Pass-to-Pass Regression Gate\]|\[Quick Compile\/Test Check\]|\[Post-Compaction Specification Anchor\])/i;
+
+function compactSingleLine(text: string, maxChars: number): string {
+	const cleaned = text.replace(/\s+/g, " ").trim();
+	if (cleaned.length <= maxChars) return cleaned;
+	return `${cleaned.slice(0, Math.max(12, maxChars - 3))}...`;
 }
 
-export function inferFallbackExecutionPhase(
-	userPrompt: string,
-	activitySummary: string,
-	fallbackPhase: ExecutionPhase = "PRECISION_CODE",
-): ExecutionPhase {
-	const combined = `${activitySummary}\n${userPrompt}`;
-	if (/\bdomain bucket:\s*test\b/i.test(activitySummary)) {
-		return "PRECISION_CODE";
-	}
-	if (
-		/\b(?:code\s+review|review\s+(?:the\s+|this\s+|some\s+|previous\s+|existing\s+|all\s+)?(?:work|code|changes|implementation|diff|pr|patch|files|design)|audit\s+(?:the\s+|this\s+|some\s+)?(?:work|code|changes|implementation|security)|stack\s*trace|traceback|segfault|typeerror|referenceerror|syntaxerror|fix\s+(?:the\s+)?bug|regression)\b/i.test(
-			combined,
-		)
-	) {
-		return "DEBUG_AUDIT";
-	}
-	if (
-		/\bdomain bucket:\s*visual_ext\b/i.test(activitySummary) ||
-		/\b(?:html\s+design|web\s*page\s+design|landing\s+page|frontend|ui\/ux|ui\s+design|visual\s+design|stylesheet|css|tailwind|glassmorphism|typography|color\s+palette|animation|hero\s+section|three\.?js|webgl|canvas|svg|glsl|wgsl|shader|3d\s+scene|3d\s+terrain)\b/i.test(
-			combined,
-		)
-	) {
-		return "CREATIVE_DESIGN";
-	}
-	return fallbackPhase;
+function clipMiddleText(text: string, maxChars: number): string {
+	const trimmed = text.trim();
+	if (trimmed.length <= maxChars) return trimmed;
+	const head = Math.floor(maxChars * 0.68);
+	const tail = Math.max(80, maxChars - head - 24);
+	return `${trimmed.slice(0, head)}\n...[omitted]...\n${trimmed.slice(trimmed.length - tail)}`;
 }
 
-export function extractLatestUserPromptFromPayload(payload: Record<string, unknown>): string {
-	const messages = payload.messages;
-	if (!Array.isArray(messages)) return "";
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const msg = messages[i];
-		if (!msg || typeof msg !== "object") continue;
-		const rec = msg as Record<string, unknown>;
-		if (rec.role !== "user") continue;
-		if (typeof rec.content === "string") {
-			const t = rec.content.trim();
-			if (t && !/^Attached image\(s\) from tool result/i.test(t) && !/^\[Negative-Path|^\[Post-Audit|^\[Quick Compile/i.test(t)) {
-				return t;
+function parseToolArgsRecord(rawArgs: unknown): Record<string, unknown> {
+	if (!rawArgs) return {};
+	if (typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+		return rawArgs as Record<string, unknown>;
+	}
+	if (typeof rawArgs === "string") {
+		try {
+			const parsed = JSON.parse(rawArgs);
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				return parsed as Record<string, unknown>;
 			}
-		} else if (Array.isArray(rec.content)) {
-			const texts: string[] = [];
-			for (const part of rec.content) {
-				if (part && typeof part === "object" && (part as Record<string, unknown>).type === "text") {
-					const txt = String((part as Record<string, unknown>).text ?? "").trim();
-					if (txt) texts.push(txt);
-				}
-			}
-			const joined = texts.join("\n").trim();
-			if (
-				joined &&
-				!/^Attached image\(s\) from tool result/i.test(joined) &&
-				!/^\[Negative-Path|^\[Post-Audit|^\[Quick Compile/i.test(joined)
-			) {
-				return joined;
-			}
+		} catch {
+			// ignore partial/non-JSON args
+		}
+	}
+	return {};
+}
+
+function extractEditPreviewText(toolName: string, args: Record<string, unknown>): string {
+	if (toolName === "write" && typeof args.content === "string") {
+		return compactSingleLine(args.content, 140);
+	}
+	if (toolName === "edit") {
+		const direct =
+			typeof args.newText === "string"
+				? args.newText
+				: typeof args.replacement === "string"
+					? args.replacement
+					: typeof args.Replacement === "string"
+						? args.Replacement
+						: "";
+		if (direct) return compactSingleLine(direct, 140);
+		if (Array.isArray(args.edits) && args.edits.length > 0) {
+			const first = args.edits[0] as Record<string, unknown> | undefined;
+			const sub =
+				typeof first?.newText === "string"
+					? first.newText
+					: typeof first?.replacement === "string"
+						? first.replacement
+						: "";
+			if (sub) return compactSingleLine(sub, 140);
 		}
 	}
 	return "";
 }
 
-export function computeFileDomainBucket(relPath: string): string {
-	const norm = relPath.replace(/\\/g, "/");
-	if (TEST_FILE_PATH_RE.test(norm)) return "test";
-	if (isFrontendOrGraphicsFilePath(norm)) return "visual_ext";
-	const parts = norm.split("/").filter(Boolean);
-	if (parts.length >= 2) {
-		return `dir:${parts.slice(0, 2).join("/").toLowerCase()}`;
+function formatToolCallForDigest(toolName: string, args: Record<string, unknown>): {
+	summary: string;
+	editedPath?: string;
+} {
+	const filePath = typeof args.path === "string" ? args.path.trim() : "";
+	if ((toolName === "write" || toolName === "edit") && filePath) {
+		const preview = extractEditPreviewText(toolName, args);
+		return {
+			summary: preview
+				? `${toolName}(path="${filePath}", preview="${preview}")`
+				: `${toolName}(path="${filePath}")`,
+			editedPath: filePath,
+		};
 	}
-	return `root:${path.extname(norm).toLowerCase() || "file"}`;
+	if ((toolName === "read" || toolName === "code_slice") && filePath) {
+		const sym =
+			typeof args.symbol === "string" && args.symbol.trim()
+				? `, symbol="${args.symbol.trim()}"`
+				: Array.isArray(args.symbols) && args.symbols.length > 0
+					? `, symbols=${JSON.stringify(args.symbols.slice(0, 4))}`
+					: args.outline === true
+						? ", outline=true"
+						: "";
+		return { summary: `${toolName}(path="${filePath}"${sym})` };
+	}
+	if (toolName === "bash" && typeof args.command === "string") {
+		return { summary: `bash(cmd="${compactSingleLine(args.command, 110)}")` };
+	}
+	if (toolName === "verify_probe") {
+		const rt = typeof args.runtime === "string" ? args.runtime : "unknown";
+		return { summary: `verify_probe(runtime="${rt}")` };
+	}
+	const keys = Object.keys(args).slice(0, 3);
+	if (keys.length === 0) return { summary: `${toolName}()` };
+	const kvs = keys
+		.map((k) => {
+			const v = args[k];
+			const str = typeof v === "string" ? v : JSON.stringify(v ?? "");
+			return `${k}=${compactSingleLine(str, 48)}`;
+		})
+		.join(", ");
+	return { summary: `${toolName}(${kvs})` };
+}
+
+function extractPlainTextFromContent(content: unknown): string {
+	if (typeof content === "string") return content.trim();
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const blk of content) {
+		if (!blk || typeof blk !== "object") continue;
+		const rec = blk as Record<string, unknown>;
+		if (
+			(rec.type === "text" || rec.type === "input_text" || rec.type === "output_text") &&
+			typeof rec.text === "string"
+		) {
+			const t = rec.text.trim();
+			if (t) parts.push(t);
+		}
+	}
+	return parts.join("\n").trim();
+}
+
+export function buildSessionTranscriptDigest(
+	payload: Record<string, unknown>,
+	options: { maxPriorTurns?: number; maxCurrentToolSteps?: number } = {},
+): SessionTranscriptDigest {
+	const rawMessages = Array.isArray(payload.messages)
+		? payload.messages
+		: Array.isArray(payload.input)
+			? payload.input
+			: [];
+	const maxPriorTurns = options.maxPriorTurns ?? 3;
+	const maxCurrentToolSteps = options.maxCurrentToolSteps ?? 5;
+
+	interface TurnSegment {
+		userText: string;
+		hasUserImage: boolean;
+		toolSteps: string[];
+		editedFiles: string[];
+		assistantTexts: string[];
+		toolCallCount: number;
+		writeCallCount: number;
+	}
+
+	const segments: TurnSegment[] = [];
+	const pendingCalls = new Map<string, { seg: TurnSegment; stepIdx: number; baseSummary: string }>();
+
+	const recordToolCall = (seg: TurnSegment | undefined, id: string | undefined, name: string, rawArgs: unknown) => {
+		if (!seg || !name) return;
+		const args = parseToolArgsRecord(rawArgs);
+		const formatted = formatToolCallForDigest(name, args);
+		const stepIdx = seg.toolSteps.length;
+		seg.toolSteps.push(formatted.summary);
+		seg.toolCallCount += 1;
+		if (formatted.editedPath) {
+			seg.writeCallCount += 1;
+			if (!seg.editedFiles.includes(formatted.editedPath)) {
+				seg.editedFiles.push(formatted.editedPath);
+			}
+		}
+		if (id) {
+			pendingCalls.set(id, { seg, stepIdx, baseSummary: formatted.summary });
+		}
+	};
+
+	const recordToolOutcome = (
+		seg: TurnSegment | undefined,
+		callId: string | undefined,
+		rawContent: unknown,
+		isError = false,
+	) => {
+		const rawText = extractPlainTextFromContent(rawContent);
+		const firstLine = compactSingleLine(rawText.split(/\r?\n/).find((l) => l.trim().length > 0) ?? "", 96);
+		const tag = isError
+			? `ERROR${firstLine ? `: ${firstLine}` : ""}`
+			: firstLine || "ok";
+		if (callId && pendingCalls.has(callId)) {
+			const entry = pendingCalls.get(callId)!;
+			entry.seg.toolSteps[entry.stepIdx] = `${entry.baseSummary} -> ${tag}`;
+			return;
+		}
+		if (seg && seg.toolSteps.length > 0) {
+			const lastIdx = seg.toolSteps.length - 1;
+			if (!seg.toolSteps[lastIdx]!.includes(" -> ")) {
+				seg.toolSteps[lastIdx] = `${seg.toolSteps[lastIdx]} -> ${tag}`;
+			}
+		}
+	};
+
+	for (const rawMsg of rawMessages) {
+		if (!rawMsg || typeof rawMsg !== "object") continue;
+		const rec = rawMsg as Record<string, unknown>;
+		const role = typeof rec.role === "string" ? rec.role : "";
+		if (role === "system" || role === "developer") continue;
+
+		const currentSeg = segments[segments.length - 1];
+
+		if (role === "user") {
+			let userText = "";
+			let hasUserImage = false;
+			if (typeof rec.content === "string") {
+				userText = rec.content.trim();
+			} else if (Array.isArray(rec.content)) {
+				const textParts: string[] = [];
+				for (const part of rec.content) {
+					if (!part || typeof part !== "object") continue;
+					const pRec = part as Record<string, unknown>;
+					if (pRec.type === "tool_result" || pRec.type === "function_call_output") {
+						recordToolOutcome(
+							currentSeg,
+							String(pRec.tool_use_id ?? pRec.call_id ?? ""),
+							pRec.content ?? pRec.output,
+							Boolean(pRec.is_error),
+						);
+					} else if (
+						(pRec.type === "text" || pRec.type === "input_text") &&
+						typeof pRec.text === "string" &&
+						pRec.text.trim()
+					) {
+						textParts.push(pRec.text.trim());
+					} else if (pRec.type === "image" || pRec.type === "image_url" || pRec.type === "input_image") {
+						hasUserImage = true;
+					}
+				}
+				userText = textParts.join("\n").trim();
+			}
+
+			if (userText && SYNTHETIC_USER_MESSAGE_RE.test(userText)) {
+				continue;
+			}
+			if (!userText && !hasUserImage) {
+				continue;
+			}
+			segments.push({
+				userText: userText || "[User attached image]",
+				hasUserImage,
+				toolSteps: [],
+				editedFiles: [],
+				assistantTexts: [],
+				toolCallCount: 0,
+				writeCallCount: 0,
+			});
+			continue;
+		}
+
+		if (role === "assistant") {
+			if (!currentSeg) continue;
+			const visText = extractPlainTextFromContent(rec.content);
+			if (visText) {
+				currentSeg.assistantTexts.push(visText);
+			}
+			if (Array.isArray(rec.tool_calls)) {
+				for (const tc of rec.tool_calls) {
+					if (!tc || typeof tc !== "object") continue;
+					const tcRec = tc as Record<string, unknown>;
+					const fn = (tcRec.function as Record<string, unknown> | undefined) ?? {};
+					recordToolCall(
+						currentSeg,
+						typeof tcRec.id === "string" ? tcRec.id : undefined,
+						typeof fn.name === "string" ? fn.name : "",
+						fn.arguments,
+					);
+				}
+			}
+			if (Array.isArray(rec.content)) {
+				for (const blk of rec.content) {
+					if (!blk || typeof blk !== "object") continue;
+					const bRec = blk as Record<string, unknown>;
+					if (bRec.type === "tool_use" || bRec.type === "toolCall") {
+						recordToolCall(
+							currentSeg,
+							typeof bRec.id === "string" ? bRec.id : undefined,
+							typeof bRec.name === "string" ? bRec.name : "",
+							bRec.input ?? bRec.arguments,
+						);
+					}
+				}
+			}
+			continue;
+		}
+
+		if (
+			role === "tool" ||
+			role === "toolResult" ||
+			rec.type === "function_call_output" ||
+			rec.type === "custom_tool_call_output"
+		) {
+			const callId = String(rec.tool_call_id ?? rec.toolCallId ?? rec.call_id ?? "");
+			recordToolOutcome(
+				currentSeg,
+				callId || undefined,
+				rec.content ?? rec.output,
+				Boolean(rec.isError ?? rec.is_error),
+			);
+		}
+	}
+
+	if (segments.length === 0) {
+		return {
+			userTurnCount: 0,
+			latestUserPrompt: "",
+			userTurnFingerprint: "",
+			currentTurnToolCalls: 0,
+			currentTurnWriteCalls: 0,
+			formattedDigest: "",
+		};
+	}
+
+	const latestSeg = segments[segments.length - 1]!;
+	const priorStart = Math.max(0, segments.length - 1 - maxPriorTurns);
+	const priorSegs = segments.slice(priorStart, segments.length - 1);
+
+	const lines: string[] = [];
+	if (priorSegs.length > 0) {
+		lines.push(`=== RECENT CONVERSATION HISTORY (${priorSegs.length} prior turn(s)) ===`);
+		for (let idx = 0; idx < priorSegs.length; idx++) {
+			const seg = priorSegs[idx]!;
+			const turnNo = priorStart + idx + 1;
+			const imgNote = seg.hasUserImage ? " [+user image]" : "";
+			lines.push(`[Turn ${turnNo}] User${imgNote}: ${clipMiddleText(seg.userText, 520)}`);
+			const actionParts: string[] = [];
+			if (seg.editedFiles.length > 0) {
+				actionParts.push(`authored [${seg.editedFiles.slice(-6).join(", ")}]`);
+			}
+			if (seg.toolSteps.length > 0 && seg.editedFiles.length === 0) {
+				actionParts.push(seg.toolSteps.slice(-3).join("; "));
+			} else if (seg.toolCallCount > 0) {
+				actionParts.push(`${seg.toolCallCount} tool call(s)`);
+			}
+			const lastReply = seg.assistantTexts[seg.assistantTexts.length - 1];
+			if (lastReply) {
+				actionParts.push(`Reply: "${compactSingleLine(lastReply, 200)}"`);
+			}
+			if (actionParts.length > 0) {
+				lines.push(`[Turn ${turnNo}] Assistant: ${actionParts.join(" | ")}`);
+			}
+		}
+		lines.push("");
+	}
+
+	const curTurnNo = segments.length;
+	const latestImgNote = latestSeg.hasUserImage ? " [+user image]" : "";
+	lines.push(`=== CURRENT ACTIVE TURN (Turn ${curTurnNo}) ===`);
+	lines.push(`User [LATEST]${latestImgNote}: ${clipMiddleText(latestSeg.userText, 2400)}`);
+	if (latestSeg.editedFiles.length > 0) {
+		lines.push(`Files authored so far in Turn ${curTurnNo}: ${latestSeg.editedFiles.slice(-8).join(", ")}`);
+	}
+	if (latestSeg.toolSteps.length === 0) {
+		lines.push("Current-turn tool activity: (none yet — selecting posture before initial response)");
+	} else {
+		const recentSteps = latestSeg.toolSteps.slice(-maxCurrentToolSteps);
+		lines.push(
+			`Current-turn recent tool activity (${latestSeg.toolCallCount} total call(s), ${latestSeg.writeCallCount} write/edit(s)):`,
+		);
+		for (const st of recentSteps) {
+			lines.push(`  - ${st}`);
+		}
+	}
+
+	const userTurnFingerprint = `${segments.length}:${latestSeg.userText.length}:${latestSeg.userText.slice(0, 160)}`;
+	return {
+		userTurnCount: segments.length,
+		latestUserPrompt: latestSeg.userText,
+		userTurnFingerprint,
+		currentTurnToolCalls: latestSeg.toolCallCount,
+		currentTurnWriteCalls: latestSeg.writeCallCount,
+		formattedDigest: lines.join("\n"),
+	};
+}
+
+export function extractLatestUserPromptFromPayload(payload: Record<string, unknown>): string {
+	return buildSessionTranscriptDigest(payload, { maxPriorTurns: 0, maxCurrentToolSteps: 0 }).latestUserPrompt;
 }
 
 export function pruneHistoricalToolImages(
@@ -540,16 +822,10 @@ export function estimatePayloadPromptTokens(payload: Record<string, unknown>): n
 	return Math.ceil(chars / 3.7);
 }
 
-const CORE_REASONING_GUIDELINES = [
-	"Before committing to a formula, deduction, or patch, pin exact input domains, ordering/tie-break rules, type/sign/rounding semantics, deep-vs-shallow mutation isolation, and degenerate boundary cases (0, 1, -1, empty, duplicates, extremes); never assume 1/2 symmetry without verifying an explicit constraint-preserving bijection.",
-	"Before your first `edit` on a repository task, decompose every specification clause and locate ALL parallel touchpoints across the codebase (synchronous + asynchronous counterparts, delegating/composition wrappers, metadata/type projections, sibling backends/adapters, and public exports) so no parallel codepath is left half-updated; NEVER weaken or rewrite pre-existing `HEAD` test assertions to mask a breaking change.",
-	"Never verify only happy paths, and never break legacy callers: materialize a working candidate to target workspace file(s) early rather than running >2 standalone ephemeral probes with nothing on disk, test speculative rewrites in `verify_probe` before overwriting a verified file on disk, probe negative/rejection paths (invalid/malformed inputs and exact exception/error/status types), explicit-vs-implicit override/collision precedence, opt-out/disabled flags (`false`/`None`), boundary/chunk-split states, AND default/legacy backward-compatibility via `verify_probe` without leaving untracked scratch files, and run the full repository test suite (including functional/integration directories, not just a single test file).",
-	"When self-testing web, UI, Canvas, or 3D WebGL code you are building, prefer `verify_probe(runtime='browser', ...)` instead of writing scratch Puppeteer scripts: it builds and serves the app in-process, launches 1920x1080 hardware-WebGL2 Chromium, reports WebGL adapter + live FPS, and returns lossless PNG screenshots. However, if the user explicitly asks you to start a live dev server or open a web page in their browser so they can view it interactively, start/open it directly for them.",
-];
-
-const CREATIVE_DESIGN_GUIDELINES = [
-	"Decompose every user requirement and interactive behavior up front, materialize working source files onto disk early (never run >2 ephemeral probes with nothing on disk), and use `code_slice(path='...', outline=true)` before editing unfamiliar large (>300-line) files.",
-	"When self-testing web, UI, Canvas, or 3D WebGL code you are building, prefer `verify_probe(runtime='browser', ...)` instead of writing scratch Puppeteer scripts: it builds and serves the app in-process, launches 1920x1080 hardware-WebGL2 Chromium, reports WebGL adapter + live FPS (headless test adapters run ~15x-50x slower than discrete desktop GPUs, so size detail for the user's stated target hardware), and returns lossless 1920x1080 PNG screenshots directly. If the user explicitly asks you to open a web page or start a server for them to view, open/start it directly.",
+export const UNIFIED_BOOST_GUIDELINES = [
+	"Match ceremony to the user's request: for direct interactive or operational tasks (opening a URL/page, starting/stopping a server, git/CLI commands, answering questions, or reviewing existing work), act directly and concisely; for creative UI, HTML/CSS, and 3D/shader design, prioritize visual craft, cohesive layout/lighting/materials, and smooth interactive controls sized for the user's target hardware.",
+	"On algorithmic, mathematical, and repository engineering tasks: pin exact input domains, boundary/tie-break/type semantics, deep-vs-shallow copy isolation, and explicit constraint-preserving bijections before assuming symmetry; locate ALL parallel touchpoints across the codebase (sync/async twins, wrappers, projections, sibling adapters, and exports) before editing, and NEVER weaken pre-existing `HEAD` test assertions.",
+	"Materialize working files onto disk early (never run >2 standalone ephemeral probes with nothing on disk), test speculative rewrites in `verify_probe` before overwriting a verified file, verify negative/rejection/opt-out/boundary and legacy pass-to-pass paths alongside happy paths (and run the full project test suite when present), and use `verify_probe(runtime='browser', ...)` for automated 1920x1080 WebGL2/UI self-checks unless the user asked you to open a live browser/server for them.",
 ];
 
 const SHARED_CODE_REVIEW_SYSTEM_PROMPT =
@@ -657,34 +933,20 @@ export function computeTargetMaxTokens(
 	model: Model<Api> | undefined,
 	thinkingLevel: string | undefined,
 	payloadEffort: unknown,
-	options: {
-		toolResultCount?: number;
-		unboundedXHigh?: boolean;
-	} = {},
 ): number {
 	if (payloadEffort === "off" || (payloadEffort === undefined && thinkingLevel === "off")) {
 		return 16384;
 	}
-	const isXHigh =
-		payloadEffort === "xhigh" ||
-		payloadEffort === "max" ||
-		thinkingLevel === "xhigh" ||
-		thinkingLevel === "max";
 	const effort = typeof payloadEffort === "string" ? payloadEffort : thinkingLevel;
-	// Preserve full 49,152 max_tokens for single-turn reasoning and initial Turn 0/1 architectural planning,
-	// then pace iterative tool-loop turns (`toolResultCount >= 2`) at 32,768 so 35k-token single-turn monologues
-	// do not burn context into premature mid-task compaction or wall-clock starvation.
-	const inIterativeToolLoop =
-		(options.toolResultCount ?? 0) >= 2 &&
-		!options.unboundedXHigh &&
-		process.env.QWEN_BOOST_XHIGH_UNBOUNDED !== "1";
-	const desired = isXHigh
-		? inIterativeToolLoop
-			? 32768
-			: 49152
-		: (effort === "high" || (!effort && model?.reasoning)) && options.unboundedXHigh
+	const desired =
+		effort === "xhigh" ||
+		effort === "max" ||
+		thinkingLevel === "xhigh" ||
+		thinkingLevel === "max" ||
+		effort === "high" ||
+		(!effort && model?.reasoning)
 			? 49152
-			: effort === "high" || effort === "medium" || model?.reasoning
+			: effort === "medium"
 				? 32768
 				: 16384;
 	const contextWindow = model?.contextWindow ?? 131072;
@@ -722,7 +984,6 @@ export function applyProviderRequestGuards(
 		codingTemperature?: number;
 		forceAllModels?: boolean;
 		contextTokens?: number | null;
-		unboundedXHigh?: boolean;
 		phase?: ExecutionPhase;
 		pruneState?: { imagePruneWatermark: number };
 	} = {},
@@ -741,11 +1002,7 @@ export function applyProviderRequestGuards(
 	}
 
 	if (options.tokenGuard !== false) {
-		const toolResultCount = countPayloadToolResults(next);
-		let targetTokens = computeTargetMaxTokens(model, thinkingLevel, payload.reasoning_effort, {
-			toolResultCount,
-			unboundedXHigh: options.unboundedXHigh ?? profile?.unboundedXHigh,
-		});
+		let targetTokens = computeTargetMaxTokens(model, thinkingLevel, payload.reasoning_effort);
 
 		// Clamp output token budget to remaining context-window headroom so strict engines (e.g. Basalt/vLLM)
 		// never reject 75%-full sessions with HTTP 400 (`prompt + max_tokens > contextWindow`) and force
@@ -965,8 +1222,11 @@ export function createInitialPerRunVerificationState(): PerRunVerificationState 
 		currentPhase: "PRECISION_CODE",
 		lastModelSelectedPhase: "PRECISION_CODE",
 		errorOverrideActive: false,
-		lastClassifiedDomainBucket: "",
-		domainBucketPhaseCache: new Map<string, ExecutionPhase>(),
+		lastJudgedUserTurnFingerprint: "",
+		lastActiveWriteFile: "",
+		pendingMemoFile: "",
+		filePhaseMemo: new Map<string, ExecutionPhase>(),
+		nonWriteToolsSincePromptStart: 0,
 		pendingPhaseReevalReason: "",
 		phaseJudgeCallCount: 0,
 		imagePruneWatermark: 0,
@@ -1003,14 +1263,15 @@ export function resetPerRunVerificationState(state: PerRunVerificationState, cwd
 	state.browserProbeVerified = false;
 	state.latestVisualCaptures = [];
 	state.latestBrowserTelemetry = "";
-	state.currentPhase = "PRECISION_CODE";
-	state.lastModelSelectedPhase = "PRECISION_CODE";
 	state.errorOverrideActive = false;
-	state.lastClassifiedDomainBucket = "";
-	state.domainBucketPhaseCache.clear();
+	state.currentPhase = state.lastModelSelectedPhase;
+	state.lastJudgedUserTurnFingerprint = "";
+	state.lastActiveWriteFile = "";
+	state.pendingMemoFile = "";
+	state.filePhaseMemo.clear();
+	state.nonWriteToolsSincePromptStart = 0;
 	state.pendingPhaseReevalReason = "";
 	state.phaseJudgeCallCount = 0;
-	state.imagePruneWatermark = 0;
 }
 
 export function shouldRunPreSettleCheck(event: {
@@ -1356,9 +1617,6 @@ export function evaluateSettlementGate(
 	state: SettlementGateInput,
 ): { shouldBlock: boolean; missingReasons: string[]; promptMessage: string } {
 	if (state.dirtyCodeFiles.size === 0) {
-		return { shouldBlock: false, missingReasons: [], promptMessage: "" };
-	}
-	if (state.phase && PHASE_PROFILES[state.phase].skipSettlementGate && state.dirtyCodeFiles.size <= 1) {
 		return { shouldBlock: false, missingReasons: [], promptMessage: "" };
 	}
 
@@ -2335,120 +2593,147 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		}
 	};
 
+	let inOutOfBandJudgeCall = false;
+
+	const isInternalSubCallPayload = (payloadRec: Record<string, unknown>): boolean => {
+		const sysText =
+			typeof payloadRec.system === "string"
+				? payloadRec.system
+				: typeof payloadRec.instructions === "string"
+					? payloadRec.instructions
+					: Array.isArray(payloadRec.messages) &&
+						  payloadRec.messages[0] &&
+						  typeof payloadRec.messages[0] === "object" &&
+						  ((payloadRec.messages[0] as Record<string, unknown>).role === "system" ||
+								(payloadRec.messages[0] as Record<string, unknown>).role === "developer")
+						? extractPlainTextFromContent((payloadRec.messages[0] as Record<string, unknown>).content)
+						: "";
+		if (!sysText) return false;
+		return (
+			sysText.startsWith(PHASE_CLASSIFIER_SYSTEM_PROMPT.slice(0, 56)) ||
+			sysText.startsWith(SHARED_CODE_REVIEW_SYSTEM_PROMPT.slice(0, 56)) ||
+			sysText.startsWith(SHARED_REASONING_SYSTEM_PROMPT.slice(0, 56))
+		);
+	};
+
 	const classifyExecutionPhaseWithModel = async (
 		ctx: ExtensionContext,
-		userPrompt: string,
-		activitySummary: string,
+		transcriptDigest: string,
+		transitionNote: string,
 		fallbackPhase: ExecutionPhase,
 	): Promise<ExecutionPhase> => {
-		const smartFallback = inferFallbackExecutionPhase(userPrompt, activitySummary, fallbackPhase);
 		const model = ctx.model;
 		if (!model || !isPhaseJudgeEnabled() || !shouldApplyTokenGuard(model, config.forceAllModels)) {
-			return smartFallback;
+			return fallbackPhase;
 		}
 
-		const boundedPrompt =
-			userPrompt.length > 3200
-				? `${userPrompt.slice(0, 2200)}\n...\n${userPrompt.slice(-900)}`
-				: userPrompt;
-		const userContent = activitySummary
-			? `Task Specification:\n${boundedPrompt}\n\nCurrent Active Work / Module Shift:\n${activitySummary}\n\nClassify the IMMEDIATE next execution phase.`
-			: `Task Specification:\n${boundedPrompt}\n\nClassify the initial execution phase for this task.`;
+		const userContent = transitionNote
+			? `${transcriptDigest}\n\nActivity Transition Trigger:\n${transitionNote}\n\nSelect the optimal execution phase for the agent's IMMEDIATE next generation.`
+			: `${transcriptDigest}\n\nSelect the optimal execution phase for the agent's IMMEDIATE next generation.`;
 
-		if (typeof ctx.modelRegistry?.streamSimple === "function") {
-			try {
-				const msg = await ctx.modelRegistry
-					.streamSimple(
-						model,
-						{
-							systemPrompt: PHASE_CLASSIFIER_SYSTEM_PROMPT,
-							messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
-						},
-						{
-							temperature: 0,
-							maxTokens: 320,
-							reasoning: model.reasoning ? "low" : undefined,
-							signal: AbortSignal.timeout(6000),
-						},
-					)
-					.result();
+		inOutOfBandJudgeCall = true;
+		try {
+			if (typeof ctx.modelRegistry?.streamSimple === "function") {
+				try {
+					const msg = await ctx.modelRegistry
+						.streamSimple(
+							model,
+							{
+								systemPrompt: PHASE_CLASSIFIER_SYSTEM_PROMPT,
+								messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
+							},
+							{
+								temperature: 0,
+								maxTokens: 384,
+								reasoning: model.reasoning ? "low" : undefined,
+								signal: AbortSignal.timeout(6000),
+							},
+						)
+						.result();
 
-				const visibleText = extractAssistantText(msg);
-				let parsed = parseExecutionPhase(visibleText);
-				if (!parsed) {
-					const thinkingText = msg.content
-						.filter((b): b is { type: "thinking"; thinking: string } => b.type === "thinking")
-						.map((b) => b.thinking)
-						.join("\n");
-					parsed = parseExecutionPhase(thinkingText, { requireTag: true });
+					const visibleText = extractAssistantText(msg);
+					let parsed = parseExecutionPhase(visibleText);
+					if (!parsed) {
+						const thinkingText = msg.content
+							.filter((b): b is { type: "thinking"; thinking: string } => b.type === "thinking")
+							.map((b) => b.thinking)
+							.join("\n");
+						parsed = parseExecutionPhase(thinkingText, { requireTag: true });
+					}
+					if (msg.usage) {
+						pi.appendUsage({
+							kind: "qwen4-boost-phase-judge",
+							provider: msg.provider,
+							model: msg.model,
+							usage: msg.usage,
+							note: `phase=${parsed ?? fallbackPhase}`,
+						});
+					}
+					if (parsed) return parsed;
+				} catch {
+					// Fall through to direct OpenAI-compatible HTTP check or fallbackPhase
 				}
-				if (msg.usage) {
-					pi.appendUsage({
-						kind: "qwen4-boost-phase-judge",
-						provider: msg.provider,
-						model: msg.model,
-						usage: msg.usage,
-						note: `phase=${parsed ?? smartFallback}`,
-					});
-				}
-				if (parsed) return parsed;
-			} catch {
-				// Fall through to direct OpenAI-compatible HTTP check or smartFallback
 			}
-		}
 
-		// Direct OpenAI-compatible HTTP fallback (covers older `pi` versions lacking `modelRegistry.streamSimple`
-		// or custom local/LAN OpenAI endpoints without auth-store entries)
-		if (model.api === "openai-completions" && typeof model.baseUrl === "string" && /^https?:\/\//i.test(model.baseUrl)) {
-			try {
-				let headers: Record<string, string> = { "Content-Type": "application/json" };
-				const authRes = await ctx.modelRegistry?.getApiKeyAndHeaders?.(model).catch(() => undefined);
-				if (authRes && authRes.ok) {
-					if (authRes.headers) {
-						for (const [hk, hv] of Object.entries(authRes.headers)) {
-							if (typeof hv === "string") headers[hk] = hv;
+			// Direct OpenAI-compatible HTTP fallback (covers older `pi` versions lacking `modelRegistry.streamSimple`
+			// or custom local/LAN OpenAI endpoints without auth-store entries)
+			if (
+				model.api === "openai-completions" &&
+				typeof model.baseUrl === "string" &&
+				/^https?:\/\//i.test(model.baseUrl)
+			) {
+				try {
+					const headers: Record<string, string> = { "Content-Type": "application/json" };
+					const authRes = await ctx.modelRegistry?.getApiKeyAndHeaders?.(model).catch(() => undefined);
+					if (authRes && authRes.ok) {
+						if (authRes.headers) {
+							for (const [hk, hv] of Object.entries(authRes.headers)) {
+								if (typeof hv === "string") headers[hk] = hv;
+							}
+						}
+						if (authRes.apiKey && !headers.Authorization) {
+							headers.Authorization = `Bearer ${authRes.apiKey}`;
 						}
 					}
-					if (authRes.apiKey && !headers.Authorization) {
-						headers.Authorization = `Bearer ${authRes.apiKey}`;
+					const url = `${model.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+					const resp = await fetch(url, {
+						method: "POST",
+						headers,
+						body: JSON.stringify({
+							model: model.id,
+							messages: [
+								{ role: "system", content: PHASE_CLASSIFIER_SYSTEM_PROMPT },
+								{ role: "user", content: userContent },
+							],
+							temperature: 0,
+							max_completion_tokens: 384,
+							...(model.reasoning ? { reasoning_effort: "low" } : {}),
+						}),
+						signal: AbortSignal.timeout(5000),
+					});
+					if (resp.ok) {
+						const data = (await resp.json()) as {
+							choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
+						};
+						const msgObj = data.choices?.[0]?.message;
+						const parsed =
+							parseExecutionPhase(msgObj?.content ?? "") ??
+							parseExecutionPhase(msgObj?.reasoning_content ?? "", { requireTag: true });
+						if (parsed) return parsed;
 					}
+				} catch {
+					// Fall through to fallbackPhase
 				}
-				const url = `${model.baseUrl.replace(/\/+$/, "")}/chat/completions`;
-				const resp = await fetch(url, {
-					method: "POST",
-					headers,
-					body: JSON.stringify({
-						model: model.id,
-						messages: [
-							{ role: "system", content: PHASE_CLASSIFIER_SYSTEM_PROMPT },
-							{ role: "user", content: userContent },
-						],
-						temperature: 0,
-						max_completion_tokens: 320,
-						...(model.reasoning ? { reasoning_effort: "low" } : {}),
-					}),
-					signal: AbortSignal.timeout(5000),
-				});
-				if (resp.ok) {
-					const data = (await resp.json()) as {
-						choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
-					};
-					const msgObj = data.choices?.[0]?.message;
-					const parsed =
-						parseExecutionPhase(msgObj?.content ?? "") ??
-						parseExecutionPhase(msgObj?.reasoning_content ?? "", { requireTag: true });
-					if (parsed) return parsed;
-				}
-			} catch {
-				// Fall through to deterministic domain heuristic
 			}
-		}
 
-		return smartFallback;
+			return fallbackPhase;
+		} finally {
+			inOutOfBandJudgeCall = false;
+		}
 	};
 
 	// -------------------------------------------------------------------------
-	// 1. Dynamic Phase Controller, KV-Aligned Visual Pruning, Output-Budget & Temp Guard
+	// 1. Zero-Heuristic Context-Aware Phase Router, Visual Pruning, Output-Budget & Temp Guard
 	// -------------------------------------------------------------------------
 	pi.on("before_provider_request", async (event, ctx) => {
 		if (!isBoostEnabled() || (!config.tokenGuard && !config.tempGuard)) return undefined;
@@ -2457,67 +2742,70 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		}
 		const payloadRec = event.payload as Record<string, unknown>;
 
-		// Catch mid-session user steering messages, `/reload` mid-session, or older `pi` versions where
-		// `before_agent_start` did not populate `activeUserPrompt` before the first LLM request!
-		const latestPayloadPrompt = extractLatestUserPromptFromPayload(payloadRec);
-		if (
-			latestPayloadPrompt &&
-			isPhaseJudgeEnabled() &&
-			(!runState.activeUserPrompt ||
-				(latestPayloadPrompt !== runState.activeUserPrompt && !runState.errorOverrideActive))
-		) {
-			const isNewSteeringPrompt =
-				Boolean(runState.activeUserPrompt) && latestPayloadPrompt !== runState.activeUserPrompt;
-			runState.activeUserPrompt = latestPayloadPrompt;
-			if (runState.phaseJudgeCallCount === 0 || isNewSteeringPrompt) {
+		if (!inOutOfBandJudgeCall && !isInternalSubCallPayload(payloadRec) && isPhaseJudgeEnabled()) {
+			const digest = buildSessionTranscriptDigest(payloadRec);
+			if (digest.latestUserPrompt) {
+				runState.activeUserPrompt = digest.latestUserPrompt;
+			}
+
+			if (
+				digest.userTurnFingerprint &&
+				digest.userTurnFingerprint !== runState.lastJudgedUserTurnFingerprint
+			) {
 				const prev = runState.currentPhase;
-				if (isQuickOperationalPrompt(latestPayloadPrompt)) {
-					runState.lastModelSelectedPhase = "QUICK_OPS";
-					runState.currentPhase = "QUICK_OPS";
-					appendPhaseLog("payload_fast_ops", prev, "QUICK_OPS", "Operational user message in payload");
-				} else if (runState.phaseJudgeCallCount < MAX_PHASE_JUDGE_CALLS) {
-					runState.phaseJudgeCallCount += 1;
-					const classified = await classifyExecutionPhaseWithModel(
-						ctx,
-						latestPayloadPrompt,
-						"",
-						runState.lastModelSelectedPhase,
-					);
-					runState.lastModelSelectedPhase = classified;
-					runState.currentPhase = classified;
-					appendPhaseLog("payload_turn_judge", prev, classified, "Classified latest user prompt from payload");
+				runState.lastJudgedUserTurnFingerprint = digest.userTurnFingerprint;
+				runState.errorOverrideActive = false;
+				runState.pendingPhaseReevalReason = "";
+				runState.pendingMemoFile = "";
+				runState.lastActiveWriteFile = "";
+				runState.filePhaseMemo.clear();
+				runState.nonWriteToolsSincePromptStart = 0;
+				runState.phaseJudgeCallCount = 1;
+
+				const classified = await classifyExecutionPhaseWithModel(
+					ctx,
+					digest.formattedDigest,
+					"",
+					runState.lastModelSelectedPhase,
+				);
+				runState.lastModelSelectedPhase = classified;
+				runState.currentPhase = classified;
+				appendPhaseLog(
+					"turn0_judge",
+					prev,
+					classified,
+					`Classified Turn ${digest.userTurnCount} from multi-turn transcript digest`,
+				);
+				updateFooterStatus(ctx);
+			} else if (
+				runState.pendingPhaseReevalReason &&
+				!runState.errorOverrideActive &&
+				runState.phaseJudgeCallCount < MAX_PHASE_JUDGE_CALLS &&
+				digest.formattedDigest
+			) {
+				const reason = runState.pendingPhaseReevalReason;
+				const memoTarget = runState.pendingMemoFile;
+				runState.pendingPhaseReevalReason = "";
+				runState.pendingMemoFile = "";
+				const prev = runState.currentPhase;
+				runState.phaseJudgeCallCount += 1;
+
+				const nextPhase = await classifyExecutionPhaseWithModel(
+					ctx,
+					digest.formattedDigest,
+					reason,
+					runState.lastModelSelectedPhase,
+				);
+				runState.lastModelSelectedPhase = nextPhase;
+				if (memoTarget) {
+					runState.filePhaseMemo.set(memoTarget, nextPhase);
 				}
+				if (!runState.errorOverrideActive) {
+					runState.currentPhase = nextPhase;
+				}
+				appendPhaseLog("activity_shift_judge", prev, runState.currentPhase, reason);
 				updateFooterStatus(ctx);
 			}
-		}
-
-		if (
-			runState.pendingPhaseReevalReason &&
-			!runState.errorOverrideActive &&
-			runState.phaseJudgeCallCount < MAX_PHASE_JUDGE_CALLS &&
-			runState.activeUserPrompt &&
-			isPhaseJudgeEnabled()
-		) {
-			const reason = runState.pendingPhaseReevalReason;
-			const targetBucket = runState.lastClassifiedDomainBucket;
-			runState.pendingPhaseReevalReason = "";
-			const prev = runState.currentPhase;
-			runState.phaseJudgeCallCount += 1;
-			const nextPhase = await classifyExecutionPhaseWithModel(
-				ctx,
-				runState.activeUserPrompt,
-				reason,
-				runState.lastModelSelectedPhase,
-			);
-			runState.lastModelSelectedPhase = nextPhase;
-			if (targetBucket) {
-				runState.domainBucketPhaseCache.set(targetBucket, nextPhase);
-			}
-			if (!runState.errorOverrideActive) {
-				runState.currentPhase = nextPhase;
-			}
-			appendPhaseLog("module_shift_judge", prev, runState.currentPhase, reason);
-			updateFooterStatus(ctx);
 		}
 
 		const usageTokens = ctx.getContextUsage?.()?.tokens ?? null;
@@ -2555,16 +2843,6 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		if (!isBoostEnabled()) return undefined;
 		if (!event.parentToolCallId && event.toolName === "adversarial_check") {
 			const maxAdv = resolveMaxAdversarialPerPrompt();
-			if (
-				(runState.currentPhase === "QUICK_OPS" || runState.lastModelSelectedPhase === "QUICK_OPS") &&
-				runState.dirtyCodeFiles.size <= 1
-			) {
-				return {
-					block: true,
-					reason:
-						"adversarial_check is disabled for direct operational/interactive requests (such as opening a web page, starting a server, CLI commands, or quick tweaks). Complete the user's request directly and reply concisely.",
-				};
-			}
 			const reqMode =
 				event.input && typeof event.input === "object"
 					? (event.input as { mode?: string }).mode
@@ -2576,12 +2854,20 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 						"adversarial_check(mode='code_review') skipped: no source files have been modified in this prompt. Reply directly to the user.",
 				};
 			}
+			if (ctx.hasUI && runState.dirtyCodeFiles.size === 0 && reqMode !== "reasoning") {
+				return {
+					block: true,
+					reason:
+						"adversarial_check skipped: no workspace files were modified in this interactive turn (pass mode='reasoning' only for standalone mathematical/logical proofs). Complete the user's request directly.",
+				};
+			}
 			if (runState.totalAdversarialCalls >= maxAdv) {
 				return {
 					block: true,
 					reason: `adversarial_check has already executed ${runState.totalAdversarialCalls} time(s) for this user prompt (limit: ${maxAdv}). Do NOT run repeated adversarial_check loops — verify directly if needed and respond to the user.`,
 				};
 			}
+			runState.totalAdversarialCalls += 1;
 		}
 		if (!event.parentToolCallId && config.verifyGuard) {
 			const dupCheck = evaluateDuplicateToolCallGuard(runState, event.toolName, event.input, ctx.cwd);
@@ -2601,12 +2887,13 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	});
 
 	// -------------------------------------------------------------------------
-	// 3. Cache-Safe Reasoning Guidelines, Per-Prompt State Reset & Compaction Anchor
+	// 3. KV-Prefix-Cache-Invariant Guidelines, Per-Prompt Reset & Compaction Anchor
 	// -------------------------------------------------------------------------
 	// IMPORTANT: Reset `runState` in `before_agent_start` (fired once per top-level user/idle-custom
 	// prompt), NOT in `agent_start` (which fires on every `agent.continue()` after `session_compact`,
-	// auto-retry, and `agent_before_settle` continuation).
-	pi.on("before_agent_start", async (event, ctx) => {
+	// auto-retry, and `agent_before_settle` continuation). System guidelines stay 100% constant across
+	// every turn so multi-turn 200K+ sessions NEVER invalidate the KV prefix cache.
+	pi.on("before_agent_start", (event, ctx) => {
 		resetPerRunVerificationState(runState, ctx.cwd);
 		const evAny = event as { messageType?: string; prompt?: unknown };
 		if (
@@ -2618,35 +2905,10 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		}
 		if (!isBoostEnabled()) return;
 
-		if (runState.activeUserPrompt && isQuickOperationalPrompt(runState.activeUserPrompt)) {
-			runState.lastModelSelectedPhase = "QUICK_OPS";
-			runState.currentPhase = "QUICK_OPS";
-			appendPhaseLog("turn0_fast_ops", "PRECISION_CODE", "QUICK_OPS", "Fast operational prompt heuristic");
-			updateFooterStatus(ctx);
-		} else if (runState.activeUserPrompt && isPhaseJudgeEnabled()) {
-			runState.phaseJudgeCallCount = 1;
-			const initialPhase = await classifyExecutionPhaseWithModel(
-				ctx,
-				runState.activeUserPrompt,
-				"",
-				"PRECISION_CODE",
-			);
-			runState.lastModelSelectedPhase = initialPhase;
-			runState.currentPhase = initialPhase;
-			appendPhaseLog("turn0_judge", "PRECISION_CODE", initialPhase, "Initial user prompt classification");
-			updateFooterStatus(ctx);
-		}
-
-		const profile = PHASE_PROFILES[runState.currentPhase];
-		if (!profile.skipTurn0Guidelines) {
-			const guidelines = event.systemPromptOptions.promptGuidelines;
-			const activeGuidelines = profile.lightweightTurn0Prompt
-				? CREATIVE_DESIGN_GUIDELINES
-				: CORE_REASONING_GUIDELINES;
-			for (const bullet of activeGuidelines) {
-				if (!guidelines.includes(bullet)) {
-					guidelines.push(bullet);
-				}
+		const guidelines = event.systemPromptOptions.promptGuidelines;
+		for (const bullet of UNIFIED_BOOST_GUIDELINES) {
+			if (!guidelines.includes(bullet)) {
+				guidelines.push(bullet);
 			}
 		}
 	});
@@ -2750,6 +3012,43 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		if (config.verifyGuard || isPhaseJudgeEnabled()) {
 			if (!event.isError && (event.toolName === "edit" || event.toolName === "write")) {
 				if (normRel) runState.consecutiveEditErrorsByFile.delete(normRel);
+				if (isPhaseJudgeEnabled() && normRel && !LOCK_OR_GENERATED_FILE_RE.test(rawPath)) {
+					if (!runState.lastActiveWriteFile) {
+						runState.lastActiveWriteFile = normRel;
+						if (
+							runState.lastModelSelectedPhase === "DEBUG_AUDIT" ||
+							runState.lastModelSelectedPhase === "ARCHITECT" ||
+							runState.nonWriteToolsSincePromptStart >= 3
+						) {
+							runState.pendingMemoFile = normRel;
+							runState.pendingPhaseReevalReason = `Transitioned from inspection/planning to authoring \`${normRel}\``;
+						} else {
+							runState.filePhaseMemo.set(normRel, runState.lastModelSelectedPhase);
+						}
+					} else if (normRel !== runState.lastActiveWriteFile) {
+						runState.lastActiveWriteFile = normRel;
+						const memoized = runState.filePhaseMemo.get(normRel);
+						if (memoized) {
+							const prev = runState.currentPhase;
+							runState.lastModelSelectedPhase = memoized;
+							runState.pendingPhaseReevalReason = "";
+							runState.pendingMemoFile = "";
+							if (!runState.errorOverrideActive && prev !== memoized) {
+								runState.currentPhase = memoized;
+								appendPhaseLog(
+									"file_memo_restore",
+									prev,
+									memoized,
+									`Returned to previously judged file \`${normRel}\` in current turn`,
+								);
+								updateFooterStatus(ctx);
+							}
+						} else {
+							runState.pendingMemoFile = normRel;
+							runState.pendingPhaseReevalReason = `Switched active authoring target to \`${normRel}\``;
+						}
+					}
+				}
 				if (rawPath && !DOC_ONLY_FILE_RE.test(rawPath) && !LOCK_OR_GENERATED_FILE_RE.test(rawPath)) {
 					runState.dirtyCodeFiles.add(rawPath);
 					runState.verifiedSinceLastEdit = false;
@@ -2785,38 +3084,6 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 						}
 					}
 
-					const domainBucket = computeFileDomainBucket(normRel || rawPath);
-					if (!runState.lastClassifiedDomainBucket) {
-						runState.lastClassifiedDomainBucket = domainBucket;
-						if (domainBucket === "visual_ext" && runState.lastModelSelectedPhase === "PRECISION_CODE") {
-							const recentDirty = Array.from(runState.dirtyCodeFiles).slice(-6).join(", ");
-							runState.pendingPhaseReevalReason = `Started authoring visual/UI file \`${normRel || rawPath}\` (domain bucket: ${domainBucket}; recent modified files: ${recentDirty})`;
-						} else {
-							runState.domainBucketPhaseCache.set(domainBucket, runState.lastModelSelectedPhase);
-						}
-					} else if (domainBucket !== runState.lastClassifiedDomainBucket) {
-						runState.lastClassifiedDomainBucket = domainBucket;
-						const cachedBucketPhase = runState.domainBucketPhaseCache.get(domainBucket);
-						if (cachedBucketPhase) {
-							const prev = runState.currentPhase;
-							runState.lastModelSelectedPhase = cachedBucketPhase;
-							runState.pendingPhaseReevalReason = "";
-							if (!runState.errorOverrideActive && prev !== cachedBucketPhase) {
-								runState.currentPhase = cachedBucketPhase;
-								appendPhaseLog(
-									"bucket_cache_restore",
-									prev,
-									cachedBucketPhase,
-									`Returned to previously classified domain bucket ${domainBucket} (${normRel || rawPath})`,
-								);
-								updateFooterStatus(ctx);
-							}
-						} else {
-							const recentDirty = Array.from(runState.dirtyCodeFiles).slice(-6).join(", ");
-							runState.pendingPhaseReevalReason = `Switched active file edits to \`${normRel || rawPath}\` (domain bucket: ${domainBucket}; recent modified files: ${recentDirty})`;
-						}
-					}
-
 					if (config.verifyGuard) {
 						const thrashMsg = evaluateEditThrash(
 							normRel,
@@ -2835,6 +3102,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					}
 				}
 			} else {
+				runState.nonWriteToolsSincePromptStart += 1;
 				const bashCmd =
 					event.toolName === "bash" && typeof event.input?.command === "string" ? event.input.command : "";
 				const isPreMaterializationExecProbe =
@@ -2904,7 +3172,6 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					}
 				} else if (event.toolName === "adversarial_check" && !event.isError) {
 					const details = event.details as { mode?: string; confirmedDefect?: boolean } | undefined;
-					runState.totalAdversarialCalls += 1;
 					runState.adversarialCheckCount += 1;
 					if (details?.mode === "code_review" || runState.dirtyCodeFiles.size > 0) {
 						runState.editsSinceLastAudit = 0;
@@ -3490,6 +3757,9 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		runState.lastModelSelectedPhase = "PRECISION_CODE";
+		runState.currentPhase = "PRECISION_CODE";
+		runState.imagePruneWatermark = 0;
 		resetPerRunVerificationState(runState, ctx.cwd);
 		runState.activeUserPrompt = "";
 		updateFooterStatus(ctx);
@@ -3528,7 +3798,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				? PHASE_PROFILES[runState.currentPhase].temperature
 				: config.codingTemperature;
 			ctx.ui.notify(
-				`pi-qwen4-boost v0.8.3: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
+				`pi-qwen4-boost v0.9.0: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
 				"info",
 			);
 		},

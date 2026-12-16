@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0
+
+- **Zero-Heuristic Multi-Turn Transcript Digest Phase & Temperature Router (`buildSessionTranscriptDigest`, `before_provider_request`, `tool_result`)**:
+  - Removed all prompt keyword regexes, file-extension/directory buckets, and sticky operational escape phases (`isQuickOperationalPrompt`, `inferFallbackExecutionPhase`, `computeFileDomainBucket`, `domainBucketPhaseCache`, and `QUICK_OPS`).
+  - Extracts a bounded multi-turn conversation & tool-activity digest directly from `payload.messages` (prior user prompts + assistant action/reply summaries + current-turn tool calls, outcomes, and 140-char authored code previews) and runs the out-of-band model router exclusively in `before_provider_request` on every new user turn (tracked by monotonic `userTurnFingerprint`, even across identical `"continue"` prompts) and genuine authoring transitions. Naturally resolves stateful multi-turn prompts (*"review existing work"* → *"continue building"*) across any domain.
+- **100% KV-Prefix-Cache-Invariant Guidelines & Decoupled Output Token Budgets (`UNIFIED_BOOST_GUIDELINES`, `computeTargetMaxTokens`, `evaluateSettlementGate`)**:
+  - Replaced phase-dependent system-prompt guideline swapping with a single constant `UNIFIED_BOOST_GUIDELINES` set so multi-turn `200K+` sessions never bust the KV prefix cache mid-session, and preserved `imagePruneWatermark` across turns within a session.
+  - Unified `high` / `xhigh` output token budgets at `49,152` (clamped dynamically to remaining context-window headroom) independent of execution phase, while keeping interactive TUI sessions (`ctx.hasUI === true`) free of forced `adversarial_check` or synthetic negative-probe blocks.
+
 ## 0.6.3
 
 - **Pre-Materialization Ephemeral-Probe Guard & Verified Checkpoint Protection (`evaluatePreMaterializationProbe`, `tool_result`, `evaluateSettlementGate`)**:

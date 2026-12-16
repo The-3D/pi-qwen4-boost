@@ -8,14 +8,15 @@ import { describe, it } from "node:test";
 import {
 	PHASE_CLASSIFIER_SYSTEM_PROMPT,
 	PHASE_PROFILES,
+	UNIFIED_BOOST_GUIDELINES,
 	analyzeProbeNegativeCoverage,
 	applyProviderRequestGuards,
 	buildAuthoritativeSpecification,
 	buildCodeReviewPrompts,
+	buildSessionTranscriptDigest,
 	canonicalizeToolCallSignature,
 	captureGitDirtyAbsPaths,
 	collectWorkspaceCodeSnapshot,
-	computeFileDomainBucket,
 	computeTargetMaxTokens,
 	consumePostCompactionSpecAnchor,
 	countPayloadToolResults,
@@ -27,11 +28,9 @@ import {
 	evaluatePreMaterializationProbe,
 	evaluateSettlementGate,
 	extractLatestUserPromptFromPayload,
-	inferFallbackExecutionPhase,
 	inspectModifiedHeadTests,
 	isBroadRepoTestCommand,
 	isFrontendOrGraphicsFilePath,
-	isQuickOperationalPrompt,
 	isRepoTestSuiteCommand,
 	isTsTypecheckCommand,
 	isVerificationBashCommand,
@@ -246,7 +245,9 @@ describe("qwen4-boost helpers", () => {
 			maxTokens: 16384,
 		} as any;
 		assert.equal(shouldApplyTokenGuard(basaltModel, false), true);
-		assert.equal(computeTargetMaxTokens(basaltModel, "high", "high"), 32768);
+		assert.equal(computeTargetMaxTokens(basaltModel, "off", "off"), 16384);
+		assert.equal(computeTargetMaxTokens(basaltModel, "medium", "medium"), 32768);
+		assert.equal(computeTargetMaxTokens(basaltModel, "high", "high"), 49152);
 		assert.equal(computeTargetMaxTokens(basaltModel, "xhigh", "xhigh"), 49152);
 
 		const anthropicModel = {
@@ -768,7 +769,7 @@ describe("v0.6 strict-tsconfig probe isolation, temperature guard, HEAD test-tam
 			maxTokens: 16384,
 		} as any;
 
-		// Unset temperature on main agent turn -> sets temperature: 0.6 and raises max_tokens: 32768
+		// Unset temperature on main agent turn -> sets temperature: 0.6 and raises max_tokens: 49152
 		const guardedMain = applyProviderRequestGuards(
 			{ max_tokens: 16384, reasoning_effort: "high" },
 			basaltModel,
@@ -776,7 +777,7 @@ describe("v0.6 strict-tsconfig probe isolation, temperature guard, HEAD test-tam
 		);
 		assert.ok(guardedMain);
 		assert.equal(guardedMain.temperature, 0.6);
-		assert.equal(guardedMain.max_tokens, 32768);
+		assert.equal(guardedMain.max_tokens, 49152);
 
 		// xhigh thinkingLevel when pi-ai clamped payload.reasoning_effort to "high" -> upgrades BOTH to "xhigh" & 49152!
 		const guardedXHigh = applyProviderRequestGuards(
@@ -791,7 +792,7 @@ describe("v0.6 strict-tsconfig probe isolation, temperature guard, HEAD test-tam
 
 		// Explicit temperature (e.g. 0.0 or 0.15 from adversarial_check) -> NEVER overwritten
 		const guardedExplicit = applyProviderRequestGuards(
-			{ max_tokens: 32768, temperature: 0.15, reasoning_effort: "high" },
+			{ max_tokens: 49152, temperature: 0.15, reasoning_effort: "high" },
 			basaltModel,
 			"high",
 		);
@@ -804,7 +805,7 @@ describe("v0.6 strict-tsconfig probe isolation, temperature guard, HEAD test-tam
 		);
 		assert.ok(guardedZero);
 		assert.equal(guardedZero.temperature, 0.0);
-		assert.equal(guardedZero.max_tokens, 32768);
+		assert.equal(guardedZero.max_tokens, 49152);
 	});
 
 	it("detects mutated pre-existing HEAD test assertions without false positives on appended or new tests", () => {
@@ -1052,7 +1053,7 @@ describe("v0.6 strict-tsconfig probe isolation, temperature guard, HEAD test-tam
 		assert.equal(errMap.has("src/parser.ts"), false);
 	});
 
-	it("paces multi-turn xhigh tool loops at 32k while preserving 49k initial reasoning and clamping context-window headroom", () => {
+	it("provides uniform 49k output budget across single-turn and multi-turn high/xhigh runs while clamping context-window headroom", () => {
 		const basaltModel = {
 			id: "qwen4-35b",
 			name: "Qwen4-35B-A3B",
@@ -1066,7 +1067,6 @@ describe("v0.6 strict-tsconfig probe isolation, temperature guard, HEAD test-tam
 			maxTokens: 16384,
 		} as any;
 
-		// Turn 0 / Turn 1 (0 or 1 tool results): full 49,152 max_tokens under xhigh
 		const turn0Payload = {
 			max_tokens: 16384,
 			reasoning_effort: "high",
@@ -1078,7 +1078,7 @@ describe("v0.6 strict-tsconfig probe isolation, temperature guard, HEAD test-tam
 		assert.equal(g0.max_tokens, 49152);
 		assert.equal(g0.reasoning_effort, "xhigh");
 
-		// Turn 2+ (2+ tool results in interactive coding loop): paces max_tokens to 32,768 while keeping reasoning_effort: "xhigh"
+		// Multi-turn tool loop keeps uniform 49,152 max_tokens (decoupled from phase/toolResultCount)
 		const turn3Payload = {
 			max_tokens: 16384,
 			reasoning_effort: "high",
@@ -1093,15 +1093,8 @@ describe("v0.6 strict-tsconfig probe isolation, temperature guard, HEAD test-tam
 		assert.equal(countPayloadToolResults(turn3Payload), 2);
 		const g3 = applyProviderRequestGuards(turn3Payload, basaltModel, "xhigh");
 		assert.ok(g3);
-		assert.equal(g3.max_tokens, 32768);
+		assert.equal(g3.max_tokens, 49152);
 		assert.equal(g3.reasoning_effort, "xhigh");
-
-		// Unbounded override restores 49,152 even on multi-turn tool loops
-		const g3Unbounded = applyProviderRequestGuards(turn3Payload, basaltModel, "xhigh", {
-			unboundedXHigh: true,
-		});
-		assert.ok(g3Unbounded);
-		assert.equal(g3Unbounded.max_tokens, 49152);
 
 		// Context-window headroom clamp: at 148,196 prompt tokens on 196,608 window, 49,152 would overflow HTTP 400!
 		// Clamps cleanly to 196,608 - 148,196 - 2,048 = 46,364 instead of crashing at 75% context.
@@ -1564,7 +1557,7 @@ describe("v0.8.0 model-driven dynamic execution phase controller & KV-aligned vi
 		maxTokens: 16384,
 	} as any;
 
-	it("parses execution phases accurately and maps phase profiles to temperature, token pacing, and anti-thrash rules", () => {
+	it("parses execution phases accurately and maps phase profiles to temperature, uniform 49k token budget, and anti-thrash rules", () => {
 		assert.equal(parseExecutionPhase("PHASE: CREATIVE_DESIGN"), "CREATIVE_DESIGN");
 		assert.equal(
 			parseExecutionPhase("Considering PRECISION_CODE vs CREATIVE_DESIGN...\nPHASE: ARCHITECT"),
@@ -1575,6 +1568,7 @@ describe("v0.8.0 model-driven dynamic execution phase controller & KV-aligned vi
 			null,
 		);
 		assert.equal(parseExecutionPhase("DEBUG_AUDIT"), "DEBUG_AUDIT");
+		assert.equal(parseExecutionPhase("PHASE: QUICK_OPS"), null);
 
 		const iterPayload = {
 			max_tokens: 16384,
@@ -1587,26 +1581,24 @@ describe("v0.8.0 model-driven dynamic execution phase controller & KV-aligned vi
 			],
 		};
 
-		// CREATIVE_DESIGN -> temp 1.0 + unbounded 49,152 max_tokens even on iterative tool turns
+		// All phases keep uniform 49,152 max_tokens (headroom-clamped) while varying temperature cleanly
 		const creativeOut = applyProviderRequestGuards(iterPayload, basaltModel, "xhigh", {
 			phase: "CREATIVE_DESIGN",
 		});
 		assert.equal(creativeOut?.temperature, 1.0);
 		assert.equal(creativeOut?.max_tokens, 49152);
 
-		// PRECISION_CODE -> temp 0.6 + 32,768 iterative max_tokens pacing
 		const precisionOut = applyProviderRequestGuards(iterPayload, basaltModel, "xhigh", {
 			phase: "PRECISION_CODE",
 		});
 		assert.equal(precisionOut?.temperature, 0.6);
-		assert.equal(precisionOut?.max_tokens, 32768);
+		assert.equal(precisionOut?.max_tokens, 49152);
 
-		// DEBUG_AUDIT -> temp 0.5 + 32,768 iterative max_tokens pacing
 		const debugOut = applyProviderRequestGuards(iterPayload, basaltModel, "xhigh", {
 			phase: "DEBUG_AUDIT",
 		});
 		assert.equal(debugOut?.temperature, 0.5);
-		assert.equal(debugOut?.max_tokens, 32768);
+		assert.equal(debugOut?.max_tokens, 49152);
 
 		// Anti-thrash is paused during clean CREATIVE_DESIGN polish, but re-engages immediately on errorOverrideActive or PRECISION_CODE
 		assert.equal(
@@ -1631,9 +1623,7 @@ describe("v0.8.0 model-driven dynamic execution phase controller & KV-aligned vi
 			/\[Anti-Thrash Checkpoint\]/,
 		);
 		assert.equal(PHASE_PROFILES.ARCHITECT.temperature, 0.85);
-		assert.equal(computeFileDomainBucket("src/shaders/water.glsl"), "visual_ext");
-		assert.equal(computeFileDomainBucket("src/export/glb.ts"), "dir:src/export");
-		assert.equal(computeFileDomainBucket("tests/glb.test.ts"), "test");
+		assert.equal(UNIFIED_BOOST_GUIDELINES.length, 3);
 	});
 
 	it("prunes historical tool screenshots in KV-cache-aligned blocks while preserving genuine user images", () => {
@@ -1887,24 +1877,23 @@ describe("v0.8.0 model-driven dynamic execution phase controller & KV-aligned vi
 				child.on("close", (code) => resolve(code));
 			});
 			assert.equal(exitCode, 0);
-			assert.equal(judgePrompts.length, 2, `Expected 2 phase judge calls (Turn 0 + module shift), got ${judgePrompts.length}`);
+			assert.equal(judgePrompts.length, 2, `Expected 2 phase judge calls (Turn 0 + activity shift), got ${judgePrompts.length}`);
 			assert.equal(mainTurnPayloads.length, 5, `Expected 5 main agent turns, got ${mainTurnPayloads.length}`);
 
-			// Turn 0 & Turn 1: CREATIVE_DESIGN -> temperature=1.0, lightweight Turn-0 prompt (no 1/2 symmetry paranoia)
+			// Turn 0 & Turn 1: CREATIVE_DESIGN -> temperature=1.0
 			assert.equal(mainTurnPayloads[0]?.temperature, 1.0);
-			assert.doesNotMatch(JSON.stringify(mainTurnPayloads[0]?.messages ?? []), /never assume 1\/2 symmetry/);
 			assert.equal(mainTurnPayloads[1]?.temperature, 1.0);
 
 			// Turn 2: right after failing `bash` (`exit 1`) -> 0ms DEBUG_AUDIT override -> temperature=0.5!
 			assert.equal(mainTurnPayloads[2]?.temperature, 0.5);
 
-			// Turn 3: right after passing `verify_probe` -> automatic recovery to CREATIVE_DESIGN -> temperature=1.0 & unbounded 49,152 output budget!
+			// Turn 3: right after passing `verify_probe` -> automatic recovery to CREATIVE_DESIGN -> temperature=1.0 & uniform 49,152 output budget!
 			assert.equal(mainTurnPayloads[3]?.temperature, 1.0);
 			assert.equal(mainTurnPayloads[3]?.max_completion_tokens ?? mainTurnPayloads[3]?.max_tokens, 49152);
 
-			// Turn 4: right after writing `src/export/glb.ts` -> module-shift judge chose PRECISION_CODE -> temperature=0.6 & 32,768 iterative output budget!
+			// Turn 4: right after writing `src/export/glb.ts` -> activity-shift judge saw digest + code preview and chose PRECISION_CODE -> temperature=0.6 & uniform 49,152 output budget!
 			assert.equal(mainTurnPayloads[4]?.temperature, 0.6);
-			assert.equal(mainTurnPayloads[4]?.max_completion_tokens ?? mainTurnPayloads[4]?.max_tokens, 32768);
+			assert.equal(mainTurnPayloads[4]?.max_completion_tokens ?? mainTurnPayloads[4]?.max_tokens, 49152);
 
 			const loggedLines = fs
 				.readFileSync(phaseLogPath, "utf8")
@@ -1917,7 +1906,7 @@ describe("v0.8.0 model-driven dynamic execution phase controller & KV-aligned vi
 					"turn0_judge:CREATIVE_DESIGN@1",
 					"bash_error:DEBUG_AUDIT@0.5",
 					"verify_probe_clean:CREATIVE_DESIGN@1",
-					"module_shift_judge:PRECISION_CODE@0.6",
+					"activity_shift_judge:PRECISION_CODE@0.6",
 				],
 			);
 		} finally {
@@ -1928,15 +1917,8 @@ describe("v0.8.0 model-driven dynamic execution phase controller & KV-aligned vi
 	});
 });
 
-describe("v0.8.1 interactive QUICK_OPS mode, pre-existing WIP git baseline exclusion, and adversarial_check spam breaker", () => {
-	it("detects operational prompts cleanly and skips mandatory adversarial_check in interactive sessions", () => {
-		assert.equal(isQuickOperationalPrompt("open a web page we were building"), true);
-		assert.equal(isQuickOperationalPrompt("can you start the dev server on port 5173"), true);
-		assert.equal(isQuickOperationalPrompt("commit and push the changes"), true);
-		assert.equal(isQuickOperationalPrompt("implement a recursive descent SQL parser with full error recovery"), false);
-		assert.equal(isQuickOperationalPrompt("fix the bug in auth token refresh race condition"), false);
-		assert.equal(parseExecutionPhase("PHASE: QUICK_OPS"), "QUICK_OPS");
-
+describe("v0.8.1 interactive settlement UX, pre-existing WIP git baseline exclusion, and adversarial_check spam breaker", () => {
+	it("skips mandatory adversarial_check and synthetic negative probes in interactive TUI sessions while catching pending TS errors", () => {
 		// Interactive TUI session (ctx.hasUI = true) with clean build does NOT demand adversarial_check or negative probe
 		const interactiveClean = evaluateSettlementGate({
 			dirtyCodeFiles: new Set(["src/App.tsx", "src/header.tsx"]),
@@ -1994,13 +1976,13 @@ describe("v0.8.1 interactive QUICK_OPS mode, pre-existing WIP git baseline exclu
 		}
 	});
 
-	it("blocks adversarial_check outright on QUICK_OPS prompts ('open the web page we were building') and blocks >1 adversarial_check on coding prompts", async () => {
+	it("blocks adversarial_check(mode='code_review') when zero files were modified and enforces the 1-call-per-prompt cap", async () => {
 		const pkgRoot = path.resolve(import.meta.dirname, "..");
 		const piBin = path.join(pkgRoot, "node_modules", ".bin", "pi");
 		const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-ops-ws-"));
 		const agDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-ops-ag-"));
 
-		const seenRequests: Array<Record<string, unknown>> = [];
+		const mainRequests: Array<Record<string, unknown>> = [];
 		let step = 0;
 
 		const buildSseToolCall = (id: string, name: string, argsObj: Record<string, unknown>) => {
@@ -2062,13 +2044,19 @@ describe("v0.8.1 interactive QUICK_OPS mode, pre-existing WIP git baseline exclu
 			});
 			req.on("end", () => {
 				const parsed = JSON.parse(body) as Record<string, unknown>;
-				seenRequests.push(parsed);
+				const msgsJson = JSON.stringify(parsed.messages ?? []);
 				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				if (msgsJson.includes("execution-phase controller")) {
+					res.end(buildSseText("judge_ops", "PHASE: PRECISION_CODE"));
+					return;
+				}
+				mainRequests.push(parsed);
 				const cur = step++;
 				if (cur === 0) {
-					// Simulate model mistakenly trying to run adversarial_check on "open the web page we were building"
+					// Simulate model mistakenly calling adversarial_check(mode='code_review') with 0 dirty files
 					res.end(
 						buildSseToolCall("tc_adv", "adversarial_check", {
+							mode: "code_review",
 							problem: "open the web page we were building",
 							candidateSolution: "xdg-open http://localhost:5173",
 						}),
@@ -2133,11 +2121,10 @@ describe("v0.8.1 interactive QUICK_OPS mode, pre-existing WIP git baseline exclu
 			});
 
 			assert.equal(exitCode, 0);
-			// ZERO out-of-band judge calls (fast QUICK_OPS heuristic) + ZERO adversarial sub-branch LLM calls -> strictly 2 main requests!
-			assert.equal(seenRequests.length, 2, `Expected strictly 2 HTTP requests (0 adversarial sub-calls), got ${seenRequests.length}`);
+			assert.equal(mainRequests.length, 2, `Expected strictly 2 main requests (0 adversarial sub-calls), got ${mainRequests.length}`);
 			assert.match(
-				JSON.stringify(seenRequests[1]),
-				/adversarial_check is disabled for direct operational\/interactive requests/,
+				JSON.stringify(mainRequests[1]),
+				/adversarial_check\(mode='code_review'\) skipped: no source files have been modified/,
 			);
 		} finally {
 			server.close();
@@ -2147,8 +2134,8 @@ describe("v0.8.1 interactive QUICK_OPS mode, pre-existing WIP git baseline exclu
 	});
 });
 
-describe("v0.8.2 HTML/UI design phase detection, LAN IP matching, and read-only bash exit-code immunity", () => {
-	it("matches LAN Basalt endpoints, extracts payload user prompts, and classifies HTML/CSS design into CREATIVE_DESIGN", () => {
+describe("v0.8.2 LAN IP matching and read-only bash exit-code immunity", () => {
+	it("matches LAN Basalt endpoints and extracts latest user prompts ignoring synthetic tool-image messages", () => {
 		const lanCustomModel = {
 			id: "strata",
 			name: "Local LAN Server",
@@ -2158,16 +2145,10 @@ describe("v0.8.2 HTML/UI design phase detection, LAN IP matching, and read-only 
 			input: ["text", "image"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			reasoning: true,
-			contextWindow: 163840,
+			contextWindow: 262144,
 			maxTokens: 49152,
 		} as any;
 		assert.equal(shouldApplyTokenGuard(lanCustomModel, false), true);
-		assert.equal(isQuickOperationalPrompt("design an html page and preview it in browser"), false);
-		assert.equal(inferFallbackExecutionPhase("create an html design for our product landing page", ""), "CREATIVE_DESIGN");
-		assert.equal(
-			inferFallbackExecutionPhase("work on the project", "Started authoring visual/UI file `index.html` (domain bucket: visual_ext)"),
-			"CREATIVE_DESIGN",
-		);
 		assert.equal(
 			extractLatestUserPromptFromPayload({
 				messages: [
@@ -2345,20 +2326,242 @@ describe("v0.8.2 HTML/UI design phase detection, LAN IP matching, and read-only 
 	});
 });
 
-describe("v0.8.3 code/work review routing to DEBUG_AUDIT instead of QUICK_OPS", () => {
-	it("never classifies review/audit prompts as QUICK_OPS and routes them to DEBUG_AUDIT", () => {
-		assert.equal(isQuickOperationalPrompt("review the work that was already done in this session by another model"), false);
-		assert.equal(isQuickOperationalPrompt("show and review the changes in the repo"), false);
-		assert.equal(isQuickOperationalPrompt("audit the HTML page implementation for bugs"), false);
-		assert.equal(
-			inferFallbackExecutionPhase("review some work that was already done in the session by another model", ""),
-			"DEBUG_AUDIT",
-		);
-		assert.equal(
-			inferFallbackExecutionPhase("review the design and implementation changes", ""),
-			"DEBUG_AUDIT",
-		);
-		assert.match(PHASE_CLASSIFIER_SYSTEM_PROMPT, /NEVER use QUICK_OPS for reviewing code\/work/);
-		assert.match(PHASE_CLASSIFIER_SYSTEM_PROMPT, /DEBUG_AUDIT: Code review, work\/PR\/diff\/design review/);
+describe("v0.9.0 zero-heuristic multi-turn transcript digest router & persistent multi-turn session routing", () => {
+	it("builds compact multi-turn session digests with prior user/assistant turns, authored code previews, and monotonic fingerprints even on identical 'continue' prompts", () => {
+		const messages: Array<Record<string, unknown>> = [
+			{ role: "system", content: "System prompt" },
+			{ role: "user", content: "open the web page we were building" },
+			{
+				role: "assistant",
+				content: "Opened http://localhost:5173.",
+				tool_calls: [
+					{
+						id: "call_1",
+						type: "function",
+						function: { name: "bash", arguments: JSON.stringify({ command: "xdg-open http://localhost:5173" }) },
+					},
+				],
+			},
+			{ role: "tool", tool_call_id: "call_1", content: "exit 0" },
+			{ role: "user", content: "create an html design for a futuristic synth dashboard" },
+			{
+				role: "assistant",
+				content: "Built hero and dark glassmorphism cards.",
+				tool_calls: [
+					{
+						id: "call_2",
+						type: "function",
+						function: {
+							name: "write",
+							arguments: JSON.stringify({
+								path: "index.html",
+								content: "<!doctype html><html class='dark'><body class='bg-slate-950 text-cyan-200'>...</body></html>",
+							}),
+						},
+					},
+				],
+			},
+			{ role: "tool", tool_call_id: "call_2", content: "Wrote index.html" },
+			// Synthetic tool-result image wrapper MUST NOT be mistaken for a human user turn!
+			{
+				role: "user",
+				content: [{ type: "text", text: "Attached image(s) from tool result:" }],
+			},
+			{ role: "user", content: "review some work that was already done in the session by another model" },
+			{
+				role: "assistant",
+				content: "Reviewed index.html: contrast on secondary labels is low and mobile sidebar collapses early.",
+				tool_calls: [
+					{
+						id: "call_3",
+						type: "function",
+						function: { name: "read", arguments: JSON.stringify({ path: "index.html" }) },
+					},
+				],
+			},
+			{ role: "tool", tool_call_id: "call_3", content: "1: <!doctype html>..." },
+			{ role: "user", content: "continue" },
+		];
+
+		const d4 = buildSessionTranscriptDigest({ messages });
+		assert.equal(d4.userTurnCount, 4);
+		assert.equal(d4.latestUserPrompt, "continue");
+		assert.match(d4.formattedDigest, /RECENT CONVERSATION HISTORY \(3 prior turn\(s\)\)/);
+		assert.match(d4.formattedDigest, /\[Turn 2\] User: create an html design for a futuristic synth dashboard/);
+		assert.match(d4.formattedDigest, /\[Turn 2\] Assistant: authored \[index\.html\]/);
+		assert.match(d4.formattedDigest, /\[Turn 3\] User: review some work that was already done in the session/);
+		assert.match(d4.formattedDigest, /User \[LATEST\]: continue/);
+
+		// A second consecutive identical "continue" prompt increments userTurnCount -> distinct userTurnFingerprint!
+		messages.push({ role: "assistant", content: "Updated mobile sidebar." });
+		messages.push({ role: "user", content: "continue" });
+		const d5 = buildSessionTranscriptDigest({ messages });
+		assert.equal(d5.userTurnCount, 5);
+		assert.notEqual(d5.userTurnFingerprint, d4.userTurnFingerprint);
+		assert.match(PHASE_CLASSIFIER_SYSTEM_PROMPT, /resolve what is being built from the preceding turns in the digest/);
+		assert.doesNotMatch(PHASE_CLASSIFIER_SYSTEM_PROMPT, /QUICK_OPS/);
+	});
+
+	it("routes a real 4-turn persistent pi session cleanly across open page (0.6) -> HTML design (1.0) -> review existing work (0.5) -> continue building (1.0) with 100% invariant system prompt", async () => {
+		const pkgRoot = path.resolve(import.meta.dirname, "..");
+		const piBin = path.join(pkgRoot, "node_modules", ".bin", "pi");
+		const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-v090-ws-"));
+		const agDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-v090-ag-"));
+		const sessDir = path.join(agDir, "sessions");
+		fs.mkdirSync(sessDir, { recursive: true });
+
+		const judgeDigests: string[] = [];
+		const mainPayloadsByTurn: Array<{ promptCount: number; temperature: unknown; systemText: string }> = [];
+
+		const buildSseText = (id: string, text: string) => {
+			const chunks = [
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
+				},
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+					usage: { prompt_tokens: 120, completion_tokens: 12, total_tokens: 132 },
+				},
+			];
+			return `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`;
+		};
+
+		const server = http.createServer((req, res) => {
+			let body = "";
+			req.on("data", (c) => {
+				body += c;
+			});
+			req.on("end", () => {
+				const parsed = JSON.parse(body) as Record<string, unknown>;
+				const msgs = (parsed.messages as Array<Record<string, unknown>> | undefined) ?? [];
+				const msgsJson = JSON.stringify(msgs);
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+
+				if (msgsJson.includes("execution-phase controller")) {
+					const userDigestMsg = String(msgs[1]?.content ?? "");
+					judgeDigests.push(userDigestMsg);
+					// Context-aware judge inspects User [LATEST] together with RECENT CONVERSATION HISTORY!
+					let phase = "PHASE: PRECISION_CODE";
+					if (userDigestMsg.includes("User [LATEST]: review some work")) {
+						phase = "PHASE: DEBUG_AUDIT";
+					} else if (userDigestMsg.includes("User [LATEST]: create an html design")) {
+						phase = "PHASE: CREATIVE_DESIGN";
+					} else if (
+						userDigestMsg.includes("User [LATEST]: ok continue building") &&
+						userDigestMsg.includes("create an html design")
+					) {
+						phase = "PHASE: CREATIVE_DESIGN";
+					}
+					res.end(buildSseText(`judge_${judgeDigests.length}`, phase));
+					return;
+				}
+
+				const sysMsg = String(msgs[0]?.content ?? "");
+				const userMsgs = msgs.filter((m) => m.role === "user");
+				mainPayloadsByTurn.push({
+					promptCount: userMsgs.length,
+					temperature: parsed.temperature,
+					systemText: sysMsg,
+				});
+				res.end(buildSseText(`turn_${mainPayloadsByTurn.length}`, `Completed turn ${mainPayloadsByTurn.length}.`));
+			});
+		});
+
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+		try {
+			const addr = server.address();
+			assert.ok(addr && typeof addr === "object");
+			fs.writeFileSync(
+				path.join(agDir, "models.json"),
+				JSON.stringify({
+					providers: {
+						basalt: {
+							baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+							api: "openai-completions",
+							apiKey: "local",
+							models: [
+								{
+									id: "qwen4-35b",
+									name: "Qwen4-35B-A3B-Test",
+									reasoning: true,
+									input: ["text", "image"],
+									contextWindow: 262144,
+									maxTokens: 49152,
+								},
+							],
+						},
+					},
+				}),
+				"utf8",
+			);
+			fs.writeFileSync(path.join(agDir, "settings.json"), JSON.stringify({ packages: [pkgRoot] }), "utf8");
+
+			const runSessionPrompt = (promptText: string) =>
+				new Promise<number | null>((resolve, reject) => {
+					const child = spawn(
+						piBin,
+						[
+							"--agent-dir",
+							agDir,
+							"--session-dir",
+							sessDir,
+							"--session-id",
+							"dogfood-flow",
+							"--provider",
+							"basalt",
+							"--model",
+							"qwen4-35b",
+							"--thinking",
+							"high",
+							"--mode",
+							"json",
+							"-p",
+							promptText,
+						],
+						{ cwd: wsDir, stdio: ["ignore", "pipe", "pipe"] },
+					);
+					child.on("error", reject);
+					child.on("close", (code) => resolve(code));
+				});
+
+			assert.equal(await runSessionPrompt("open the web page we were building"), 0);
+			assert.equal(await runSessionPrompt("create an html design for our SaaS analytics dashboard"), 0);
+			assert.equal(await runSessionPrompt("review some work that was already done in the session by another model"), 0);
+			assert.equal(await runSessionPrompt("ok continue building"), 0);
+
+			assert.equal(judgeDigests.length, 4);
+			assert.equal(mainPayloadsByTurn.length, 4);
+
+			// Turn 1 ("open the web page") -> 0.6; Turn 2 ("create html design") -> 1.0; Turn 3 ("review existing work") -> 0.5; Turn 4 ("ok continue building" with full multi-turn context!) -> 1.0!
+			assert.deepEqual(
+				mainPayloadsByTurn.map((t) => t.temperature),
+				[0.6, 1.0, 0.5, 1.0],
+			);
+
+			// Verify Turn 4's judge actually received the multi-turn history from Turns 1-3!
+			assert.match(judgeDigests[3]!, /RECENT CONVERSATION HISTORY \(3 prior turn\(s\)\)/);
+			assert.match(judgeDigests[3]!, /create an html design for our SaaS analytics dashboard/);
+			assert.match(judgeDigests[3]!, /review some work that was already done in the session/);
+			assert.match(judgeDigests[3]!, /User \[LATEST\]: ok continue building/);
+
+			// System prompt must stay 100% byte-identical across all 4 phases/turns so KV prefix cache is NEVER invalidated!
+			const sys0 = mainPayloadsByTurn[0]!.systemText;
+			assert.ok(sys0.length > 100);
+			for (const turn of mainPayloadsByTurn) {
+				assert.equal(turn.systemText, sys0, "System prompt must never mutate across phase transitions");
+			}
+		} finally {
+			server.close();
+			fs.rmSync(wsDir, { recursive: true, force: true });
+			fs.rmSync(agDir, { recursive: true, force: true });
+		}
 	});
 });

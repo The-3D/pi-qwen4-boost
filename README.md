@@ -41,12 +41,12 @@ See [`benchmarks/FRONTIER_RESULTS.md`](./benchmarks/FRONTIER_RESULTS.md) and [`b
 
 Models with `~3B` active parameters per token have strong reasoning priors and fast parallel throughput, but exhibit five predictable failure modes in stock coding-agent harnesses:
 
-1. **`16k` Output-Token Starvation & Fixed-Temperature Rigidity (`before_agent_start` / `before_provider_request` Dynamic Phase Controller)**
+1. **`16k` Output-Token Starvation & Fixed-Temperature Rigidity (`before_provider_request` Zero-Heuristic Multi-Turn Transcript Digest Router)**
    - Stock `pi` defaults OpenAI-compatible models to `maxTokens: 16384` (truncating deep `<think>` chains mid-JSON), while pinning a single static coding temperature across all workloads either hurts creative UI/shader/design synthesis (`0.6` too rigid) or increases algorithmic/debugging variance (`1.0` too noisy).
-   - **Fix (`v0.8.0`):** Queries the active model out-of-band (`reasoning: "low"`, `temp: 0`) at Turn 0 and on module-domain shifts (cached per domain bucket) to select the execution phase automatically without invalidating the main KV prefix cache:
-     - `CREATIVE_DESIGN` (`temp = 1.0`, `49,152` `max_tokens`, lightweight Turn-0 prompt, anti-thrash paused on clean state)
-     - `ARCHITECT` (`temp = 0.85`, `49,152` `max_tokens`)
-     - `PRECISION_CODE` (`temp = 0.60`, `32,768` iterative `max_tokens` pacing, full specification & symmetry guidelines)
+   - **Fix (`v0.9.0`):** Extracts a compact **multi-turn conversation & live tool-activity digest** directly from `payload.messages` (last 3 user/assistant turns + current-turn tool calls, outcomes, and authored code previews — **zero regexes, zero file-extension buckets**) and queries the active model out-of-band (`reasoning: "low"`, `temp: 0`) on new user turns and genuine authoring transitions while keeping system guidelines 100% constant for `200K+` KV prefix-cache stability and `max_tokens = 49,152` headroom-clamped across all phases:
+     - `CREATIVE_DESIGN` (`temp = 1.0`, anti-thrash paused on clean state)
+     - `ARCHITECT` (`temp = 0.85`, anti-thrash paused on clean state)
+     - `PRECISION_CODE` (`temp = 0.60`)
      - `DEBUG_AUDIT` (`temp = 0.50`, `0 ms` automatic override on compile, typecheck, runtime, shader, or test errors with automatic recovery once a clean probe passes)
    - Also performs **KV-prefix-cache-aligned block-watermark pruning** of historical tool-result screenshots (`> 10` active tool images -> keep latest `4`) while leaving user-uploaded prompt images untouched.
 2. **Attention Dilution on Large File Reads (`code_slice` Tool)**
