@@ -368,25 +368,132 @@ const MIME_TYPES: Record<string, string> = {
 	".gltf": "model/gltf+json",
 };
 
-export function findChromiumExecutable(): string | null {
+export function buildWebGlLaunchArgCandidates(platform: NodeJS.Platform = process.platform): string[][] {
+	if (platform === "win32") {
+		return [
+			["--enable-webgl", "--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=d3d11"],
+			["--enable-webgl", "--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=d3d11on12"],
+			["--enable-webgl", "--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=gl"],
+			[
+				"--enable-webgl",
+				"--ignore-gpu-blocklist",
+				"--use-gl=angle",
+				"--use-angle=swiftshader",
+				"--enable-unsafe-swiftshader",
+			],
+			["--enable-webgl", "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader"],
+		];
+	}
+	if (platform === "darwin") {
+		return [
+			["--enable-webgl", "--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=metal"],
+			["--enable-webgl", "--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=gl"],
+			[
+				"--enable-webgl",
+				"--ignore-gpu-blocklist",
+				"--use-gl=angle",
+				"--use-angle=swiftshader",
+				"--enable-unsafe-swiftshader",
+			],
+			["--enable-webgl", "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader"],
+		];
+	}
+	return [
+		["--enable-webgl", "--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=gl-egl"],
+		[
+			"--enable-webgl",
+			"--ignore-gpu-blocklist",
+			"--ozone-platform=headless",
+			"--use-gl=angle",
+			"--use-angle=gl-egl",
+		],
+		["--enable-webgl", "--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=gl"],
+		["--enable-webgl", "--ignore-gpu-blocklist", "--use-gl=egl"],
+		[
+			"--enable-webgl",
+			"--ignore-gpu-blocklist",
+			"--use-gl=angle",
+			"--use-angle=vulkan",
+			"--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE",
+		],
+		[
+			"--enable-webgl",
+			"--ignore-gpu-blocklist",
+			"--use-gl=angle",
+			"--use-angle=swiftshader",
+			"--enable-unsafe-swiftshader",
+		],
+		["--enable-webgl", "--ignore-gpu-blocklist", "--use-gl=swiftshader", "--enable-unsafe-swiftshader"],
+	];
+}
+
+export function findChromiumExecutable(pwPath?: string | null): string | null {
 	const envCand = process.env.CHROME_BIN || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
 	if (envCand && fs.existsSync(envCand)) return envCand;
 
+	if (pwPath) {
+		try {
+			const req = createRequire(pwPath);
+			const pwMod = req(pwPath) as { chromium?: { executablePath?: () => string } };
+			const pwExe = pwMod?.chromium?.executablePath?.();
+			if (typeof pwExe === "string" && pwExe && fs.existsSync(pwExe)) {
+				return pwExe;
+			}
+		} catch {
+			// fall through to cache & system binary discovery
+		}
+	}
+
 	const home = os.homedir();
+	const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
 	const searchRoots = [
+		process.env.PLAYWRIGHT_BROWSERS_PATH || "",
 		path.join(home, ".cache", "ms-playwright"),
+		path.join(home, "Library", "Caches", "ms-playwright"),
+		path.join(localAppData, "ms-playwright"),
 		path.join(home, ".cache", "puppeteer", "chrome"),
-	];
+	].filter(Boolean);
 
 	for (const root of searchRoots) {
 		if (!fs.existsSync(root)) continue;
 		try {
 			const entries = fs.readdirSync(root).sort().reverse();
 			for (const entry of entries) {
-				if (!entry.startsWith("chromium-") && !entry.startsWith("linux-")) continue;
+				if (
+					!entry.startsWith("chromium-") &&
+					!entry.startsWith("chromium_headless_shell-") &&
+					!entry.startsWith("linux-") &&
+					!entry.startsWith("win64-") &&
+					!entry.startsWith("mac")
+				) {
+					continue;
+				}
 				const candidates = [
 					path.join(root, entry, "chrome-linux64", "chrome"),
 					path.join(root, entry, "chrome-linux", "chrome"),
+					path.join(root, entry, "chrome-headless-shell-linux64", "chrome-headless-shell"),
+					path.join(root, entry, "chrome-win64", "chrome.exe"),
+					path.join(root, entry, "chrome-win", "chrome.exe"),
+					path.join(root, entry, "chrome-headless-shell-win64", "chrome-headless-shell.exe"),
+					path.join(
+						root,
+						entry,
+						"chrome-mac-arm64",
+						"Google Chrome for Testing.app",
+						"Contents",
+						"MacOS",
+						"Google Chrome for Testing",
+					),
+					path.join(
+						root,
+						entry,
+						"chrome-mac",
+						"Google Chrome for Testing.app",
+						"Contents",
+						"MacOS",
+						"Google Chrome for Testing",
+					),
+					path.join(root, entry, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
 				];
 				for (const c of candidates) {
 					if (fs.existsSync(c)) return c;
@@ -397,7 +504,26 @@ export function findChromiumExecutable(): string | null {
 		}
 	}
 
-	for (const sysBin of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"]) {
+	const progFiles = process.env.PROGRAMFILES || "C:\\Program Files";
+	const progFilesX86 = process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)";
+	const sysBins = [
+		"/usr/bin/chromium",
+		"/usr/bin/chromium-browser",
+		"/usr/bin/google-chrome",
+		"/usr/bin/google-chrome-stable",
+		"/snap/bin/chromium",
+		"/usr/bin/microsoft-edge",
+		"/usr/bin/brave-browser",
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		"/Applications/Chromium.app/Contents/MacOS/Chromium",
+		"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+		path.join(progFiles, "Google", "Chrome", "Application", "chrome.exe"),
+		path.join(progFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
+		path.join(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
+		path.join(progFilesX86, "Microsoft", "Edge", "Application", "msedge.exe"),
+		path.join(progFiles, "Microsoft", "Edge", "Application", "msedge.exe"),
+	];
+	for (const sysBin of sysBins) {
 		if (fs.existsSync(sysBin)) return sysBin;
 	}
 	return null;
@@ -405,9 +531,13 @@ export function findChromiumExecutable(): string | null {
 
 export function resolvePlaywrightModulePath(cwd: string): string | null {
 	const home = os.homedir();
+	const execDir = path.dirname(process.execPath);
+	const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
 	const bases = [
 		cwd,
 		PKG_ROOT,
+		path.join(home, ".pi", "agent"),
+		path.join(home, ".pi"),
 		path.join(home, ".hermes", "hermes-agent"),
 	];
 	for (const base of bases) {
@@ -415,7 +545,7 @@ export function resolvePlaywrightModulePath(cwd: string): string | null {
 		if (!fs.existsSync(pkgJson)) continue;
 		try {
 			const req = createRequire(pkgJson);
-			for (const modName of ["playwright", "playwright-core"]) {
+			for (const modName of ["playwright", "playwright-core", "@playwright/test"]) {
 				try {
 					return req.resolve(modName);
 				} catch {
@@ -424,6 +554,30 @@ export function resolvePlaywrightModulePath(cwd: string): string | null {
 			}
 		} catch {
 			// ignore
+		}
+	}
+
+	// Also check global node_modules installations (nvm / system / Windows npm global)
+	const globalNodeModules = [
+		...(process.env.NODE_PATH ? process.env.NODE_PATH.split(path.delimiter) : []),
+		path.resolve(execDir, "..", "lib", "node_modules"),
+		path.resolve(execDir, "node_modules"),
+		path.join(appData, "npm", "node_modules"),
+		"/usr/local/lib/node_modules",
+		"/usr/lib/node_modules",
+	].filter(Boolean);
+	for (const nmDir of globalNodeModules) {
+		for (const modName of ["playwright", "playwright-core"]) {
+			const candDir = path.join(nmDir, modName);
+			const candPkg = path.join(candDir, "package.json");
+			if (fs.existsSync(candPkg)) {
+				try {
+					const req = createRequire(candPkg);
+					return req.resolve(candDir);
+				} catch {
+					// try next
+				}
+			}
 		}
 	}
 	return null;
@@ -472,13 +626,14 @@ function resolveStaticRootAndBuildIfNeeded(cwd: string): {
 					const env = {
 						...process.env,
 						CI: "true",
-						PATH: `${path.join(os.homedir(), ".local", "bin")}:${process.env.PATH || ""}`,
+						PATH: `${path.join(os.homedir(), ".local", "bin")}${path.delimiter}${process.env.PATH || ""}`,
 					};
-					const buildRes = spawnSync("npm", ["run", "build"], {
+					const buildRes = spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", ["run", "build"], {
 						cwd,
 						env,
 						encoding: "utf8",
 						timeout: 90_000,
+						shell: process.platform === "win32",
 					});
 					if (buildRes.status !== 0) {
 						const out = `${buildRes.stdout || ""}\n${buildRes.stderr || ""}`.trim();
@@ -559,11 +714,12 @@ export async function runBrowserVisualProbe(options: {
 	code: string;
 	timeoutMs?: number;
 	signal?: AbortSignal;
+	glArgCandidates?: string[][];
 }): Promise<BrowserProbeResult> {
 	const startedAt = Date.now();
 	const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 45_000, 5_000), 90_000);
 	const pwPath = resolvePlaywrightModulePath(options.cwd);
-	const chromeBin = findChromiumExecutable();
+	const chromeBin = findChromiumExecutable(pwPath);
 
 	if (!pwPath || !chromeBin) {
 		const msg = `Browser probe unavailable: playwright=${pwPath ?? "missing"}, chromium=${chromeBin ?? "missing"}`;
@@ -626,6 +782,11 @@ export async function runBrowserVisualProbe(options: {
 			defaultUrl = `http://127.0.0.1:${staticSrv.port}/`;
 		}
 
+		const glCandidates =
+			Array.isArray(options.glArgCandidates) && options.glArgCandidates.length > 0
+				? options.glArgCandidates
+				: buildWebGlLaunchArgCandidates(process.platform);
+
 		// Write self-contained ESM runner executing inside a clean child process so timeouts/signals kill Chromium cleanly
 		const runnerSource = `
 import assert from "node:assert/strict";
@@ -638,6 +799,7 @@ const { chromium } = req(${JSON.stringify(pwPath)});
 const DEFAULT_URL = ${JSON.stringify(defaultUrl)};
 const CHROME_BIN = ${JSON.stringify(chromeBin)};
 const OUT_JSON = ${JSON.stringify(tmpOutJson)};
+const GL_ARG_CANDIDATES = ${JSON.stringify(glCandidates)};
 
 const consoleErrors = [];
 const pageErrors = [];
@@ -662,29 +824,81 @@ function clampViewportClip(rawClip, vpW = 1920, vpH = 1080) {
   return { x, y, width, height };
 }
 
+async function probeWebGlInBrowser(browserInstance) {
+  let ctx = null;
+  try {
+    ctx = await browserInstance.newContext({ viewport: { width: 64, height: 64 } });
+    const p = await ctx.newPage();
+    const res = await p.evaluate(() => {
+      const c = document.createElement("canvas");
+      const gl2 = c.getContext("webgl2");
+      const gl = gl2 || c.getContext("webgl");
+      if (!gl) return { ok: false, webgl2: false, renderer: "", isSoftware: false };
+      const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      const renderer = dbg
+        ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "")
+        : String(gl.getParameter(gl.RENDERER) || "");
+      const lose = gl.getExtension("WEBGL_lose_context");
+      if (lose) lose.loseContext();
+      const isSoftware = /swiftshader|llvmpipe|softpipe|software/i.test(renderer);
+      return { ok: true, webgl2: Boolean(gl2), renderer, isSoftware };
+    });
+    await ctx.close().catch(() => {});
+    return res;
+  } catch {
+    if (ctx) await ctx.close().catch(() => {});
+    return { ok: false, webgl2: false, renderer: "", isSoftware: false };
+  }
+}
+
 async function launchBrowser() {
-  for (const glArgs of [
-    ["--enable-webgl", "--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=gl-egl"],
-    ["--enable-webgl", "--ignore-gpu-blocklist", "--use-gl=angle"],
-  ]) {
+  let softwareFallbackBrowser = null;
+  let softwareFallbackRenderer = "";
+  for (const glArgs of GL_ARG_CANDIDATES) {
+    let candBrowser = null;
     try {
-      return await chromium.launch({
+      candBrowser = await chromium.launch({
         executablePath: CHROME_BIN,
         headless: true,
         args: [...glArgs, "--window-size=1920,1080"],
       });
+      // Verify WebGL context creation actually works (chromium.launch does NOT throw when an ANGLE backend fails!)
+      const check = await probeWebGlInBrowser(candBrowser);
+      if (check.ok && !check.isSoftware) {
+        if (softwareFallbackBrowser) {
+          await softwareFallbackBrowser.close().catch(() => {});
+          softwareFallbackBrowser = null;
+        }
+        return { browser: candBrowser, initialRenderer: check.renderer };
+      }
+      if (check.ok && check.isSoftware) {
+        if (!softwareFallbackBrowser) {
+          softwareFallbackBrowser = candBrowser;
+          softwareFallbackRenderer = check.renderer;
+          candBrowser = null;
+        } else {
+          await candBrowser.close().catch(() => {});
+        }
+        continue;
+      }
+      await candBrowser.close().catch(() => {});
     } catch {
-      // fallback
+      if (candBrowser) await candBrowser.close().catch(() => {});
     }
   }
-  return await chromium.launch({ executablePath: CHROME_BIN, headless: true });
+  if (softwareFallbackBrowser) {
+    return { browser: softwareFallbackBrowser, initialRenderer: softwareFallbackRenderer };
+  }
+  const plain = await chromium.launch({ executablePath: CHROME_BIN, headless: true });
+  return { browser: plain, initialRenderer: "" };
 }
 
-const browser = await launchBrowser();
+const launched = await launchBrowser();
+const browser = launched.browser;
 let exitCode = 0;
 let userError = "";
 let fps = 0;
-let gpuRenderer = "";
+let gpuRenderer = launched.initialRenderer || "";
 let visualMetrics = null;
 let domSummary = null;
 
@@ -930,7 +1144,7 @@ ${options.code}
     }, fullFrameShot || captures[captures.length - 1] || null);
 
     fps = diag.fps || 0;
-    gpuRenderer = diag.gpuRenderer || "";
+    gpuRenderer = diag.gpuRenderer || gpuRenderer || "";
     visualMetrics = diag.metrics;
     domSummary = { canvas: diag.canvas, buttons: diag.buttons, inputs: diag.inputs };
   }
@@ -980,15 +1194,19 @@ process.exit(exitCode);
 				env: {
 					...process.env,
 					CI: "true",
-					PATH: `${path.join(os.homedir(), ".local", "bin")}:${process.env.PATH || ""}`,
+					PATH: `${path.join(os.homedir(), ".local", "bin")}${path.delimiter}${process.env.PATH || ""}`,
 				},
 				stdio: ["ignore", "pipe", "pipe"],
-				detached: true,
+				detached: process.platform !== "win32",
 			});
 
 			const killGroup = (sig: NodeJS.Signals) => {
 				try {
-					if (child.pid) process.kill(-child.pid, sig);
+					if (process.platform !== "win32" && child.pid) {
+						process.kill(-child.pid, sig);
+						return;
+					}
+					child.kill(sig);
 				} catch {
 					try {
 						child.kill(sig);

@@ -46,6 +46,7 @@ import {
 	type DuplicateCallGuardState,
 } from "../extensions/qwen4-boost.ts";
 import {
+	buildWebGlLaunchArgCandidates,
 	computePixelTransectMetrics,
 	findChromiumExecutable,
 	resolvePlaywrightModulePath,
@@ -3066,6 +3067,64 @@ assert.equal(custom.height, 180);
 			server.close();
 			fs.rmSync(wsDir, { recursive: true, force: true });
 			fs.rmSync(agDir, { recursive: true, force: true });
+		}
+	});
+
+	it("orders OS-appropriate WebGL2 backends and automatically recovers when a candidate launches Chromium with null WebGL2 context (v0.10.2)", async (t) => {
+		const winCands = buildWebGlLaunchArgCandidates("win32");
+		assert.ok(winCands[0]?.includes("--use-angle=d3d11"), "Windows should prioritize Direct3D11 over Linux gl-egl");
+		assert.ok(!winCands[0]?.includes("--use-angle=gl-egl"));
+		assert.ok(winCands.some((c) => c.includes("--enable-unsafe-swiftshader")));
+
+		const macCands = buildWebGlLaunchArgCandidates("darwin");
+		assert.ok(macCands[0]?.includes("--use-angle=metal"));
+
+		const linuxCands = buildWebGlLaunchArgCandidates("linux");
+		assert.ok(linuxCands[0]?.includes("--use-angle=gl-egl"));
+		assert.ok(linuxCands.some((c) => c.includes("--ozone-platform=headless")));
+		assert.ok(linuxCands.some((c) => c.includes("--use-angle=gl")));
+		assert.ok(linuxCands.some((c) => c.includes("--enable-unsafe-swiftshader")));
+
+		const pwPath = resolvePlaywrightModulePath(process.cwd());
+		const chromeBin = findChromiumExecutable(pwPath);
+		if (!chromeBin || !pwPath) {
+			t.skip("Playwright/Chromium not installed on host");
+			return;
+		}
+
+		const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-webgl-fallback-"));
+		try {
+			fs.writeFileSync(
+				path.join(wsDir, "index.html"),
+				`<!doctype html><html><body><canvas id="c" width="320" height="240"></canvas></body></html>`,
+				"utf8",
+			);
+
+			// Force Candidate #1 to an incompatible/disabled GL backend (`--disable-3d-apis`), which launches Chromium
+			// WITHOUT throwing while `getContext("webgl2")` returns `null` — simulating the exact client-machine bug!
+			const res = await runBrowserVisualProbe({
+				cwd: wsDir,
+				glArgCandidates: [
+					["--disable-3d-apis"],
+					...buildWebGlLaunchArgCandidates(process.platform),
+				],
+				code: `
+const hasGl2 = await page.evaluate(() => {
+  const c = document.getElementById("c");
+  const gl = c.getContext("webgl2");
+  if (!gl) return false;
+  gl.clearColor(0.2, 0.7, 0.3, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  return true;
+});
+assert.equal(hasGl2, true, "Expected launchBrowser() to skip broken Candidate #1 and provide a working WebGL2 context");
+`,
+			});
+
+			assert.equal(res.exitCode, 0, res.formatted);
+			assert.ok(res.gpuRenderer.length > 0, `Expected detected WebGL renderer, got "${res.gpuRenderer}"`);
+		} finally {
+			fs.rmSync(wsDir, { recursive: true, force: true });
 		}
 	});
 });

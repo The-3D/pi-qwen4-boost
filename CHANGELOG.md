@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.2
+
+- **Verified WebGL2 Context Probing & Cross-Platform Client Browser Launch (`src/browser-probe.ts`)**:
+  - Fixed a silent WebGL failure on client machines where `chromium.launch` succeeded without throwing on an incompatible `--use-angle=gl-egl` flag (leaving `canvas.getContext("webgl2") === null` on Windows Direct3D11, macOS Metal, Linux NVIDIA X11/Wayland, or Chromium 130+ without `--enable-unsafe-swiftshader`).
+  - `launchBrowser()` now orders GPU candidates per OS (`d3d11` / `d3d11on12` / `gl` on Windows, `metal` / `gl` on macOS, `gl-egl` / `--ozone-platform=headless + gl-egl` / `gl` / `egl` / `vulkan` on Linux, plus `--use-angle=swiftshader --enable-unsafe-swiftshader` fallback) and actively verifies `canvas.getContext("webgl2")` inside Chromium before accepting a backend — preferring hardware GPU renderers over software SwiftShader while guaranteeing WebGL2 availability everywhere.
+  - Added cross-platform Playwright (`~/.pi/agent`, global npm, `@playwright/test`) and Chromium (`chromium.executablePath()`, Windows/macOS/Linux caches & Chrome/Edge/Chromium system binaries) discovery plus Windows `npm.cmd` & `path.delimiter` support.
+
 ## 0.10.1
 
 - **Behavioral Trajectory-Poisoning Detection & `/tree` Branch-Rewind Sync (`evaluateContextRotStatus`, `session_tree`)**:

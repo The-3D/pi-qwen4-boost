@@ -1,5 +1,5 @@
 /**
- * pi-qwen4-boost (v0.10.1)
+ * pi-qwen4-boost (v0.10.2)
  *
  * General reasoning & software-engineering accuracy booster for Qwen4-35B-A3B
  * and compact-active MoE reasoning models in @earendil-works/pi-coding-agent.
@@ -4244,7 +4244,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				? PHASE_PROFILES[runState.currentPhase].temperature
 				: config.codingTemperature;
 			ctx.ui.notify(
-				`pi-qwen4-boost v0.10.1: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), ctxTokens=${runState.lastObservedContextTokens}(shallowStreak=${runState.shallowThinkingStreak}), debugStreaks=${runState.consecutiveDebugTurnsByFile.size}, tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
+				`pi-qwen4-boost v0.10.2: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), ctxTokens=${runState.lastObservedContextTokens}(shallowStreak=${runState.shallowThinkingStreak}), debugStreaks=${runState.consecutiveDebugTurnsByFile.size}, tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
 				"info",
 			);
 		},
