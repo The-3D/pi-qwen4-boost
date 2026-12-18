@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.0
+
+- **Native-Pixel Zoomed ROI Crops & Quantitative Pixel-Transect Probes (`src/browser-probe.ts`, `verify_probe`)**:
+  - Extended `capture(label, options)` in `verify_probe(runtime="browser")` to support native-pixel ROI crops (`{ clip: { x, y, width, height } }`, `"center"` `480x480`, `"center-tight"` `320x320`, or CSS `selector` bounding boxes), giving multimodal ViTs `10x–20x` higher spatial resolution on fine seams, textures, borders, and UI typography while keeping whole-scene exposure telemetry anchored to full-viewport frames.
+  - Added `sampleTransect(x1, y1, x2, y2, { steps, bandRadius, label })` + pure exported `computePixelTransectMetrics(...)` (3-tap median outlier rejection + midpoint-anchored `10%..90%` sub-step crossing interpolation along arbitrary RGB color vectors, including iso-luminant transitions), returning `transitionWidthPx`, `sharpnessRatio`, `maxStepRgbDelta`, `maxStepRgbPerPx`, `p95StepRgbDelta`, `regime` (`uniform` / `smooth` / `moderate` / `sharp`), and `maxJumpAt` coordinates.
+- **Cross-Turn Fix-Loop Breaker & Gated-DeltaNet Context-Rot Guard (`extensions/qwen4-boost.ts`)**:
+  - Tracks consecutive `DEBUG_AUDIT` user turns modifying the same production file across multi-turn interactive and resumed sessions (`commitCompletedTurnDebugStreak`, persisted out-of-band via `pi.appendEntry("qwen4-boost-debug-streak", ...)` with zero tokens sent to the LLM and zero KV-cache impact), injecting KV-cache-safe `[Cross-Turn Root-Cause Checkpoint]` (attempt #2) and `[Multi-Turn Fix-Loop Breaker]` (attempt #3+) notices on `tool_result` to stop repetitive constant-nudging and reset automatically once the session leaves `DEBUG_AUDIT`.
+  - Added `evaluateContextRotStatus` + `turn_end` reasoning-depth monitoring (`CONTEXT_ROT_ELEVATED_TOKENS = 96,000`, `CONTEXT_ROT_SEVERE_TOKENS = 140,000`, `SHALLOW_THINKING_TOKEN_THRESHOLD = 450`), surfacing live TUI footer badges (`[CTX 100k: /compact advised]` / `[CTX-ROT 148k: /compact]`), one-time TUI notifications, and a tail-only `[Long-Context Focus Guard]` when deep context + collapsed thinking occur during debugging.
+- **On-Demand Visual, Shader, 3D & UI Root-Cause Skill (`skills/qwen4-visual-debug/SKILL.md`)**:
+  - Added a dedicated on-demand `pi` skill (`0` prompt tokens on backend/CLI/systems tasks) covering downstream weight-crushing (`pow` / narrow height-lerp `depth`), unwarped geometric iso-contours, UV mipmap `dFdx`/`textureGrad` seams, sRGB/premultiplied-alpha banding, CSS stacking/flex overflow, false-color RGB weight isolation, and quantitative verification via zoomed `capture(..., { clip })` + `sampleTransect(...)`.
+
 ## 0.9.1
 
 - **Visual, Shader & UI Defect-Fix Routing (`PHASE_CLASSIFIER_SYSTEM_PROMPT`)**:

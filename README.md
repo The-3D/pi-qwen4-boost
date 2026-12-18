@@ -54,15 +54,16 @@ Models with `~3B` active parameters per token have strong reasoning priors and f
    - **Fix:** `code_slice` extracts the exact numbered symbol body (`Class.method`, `Module::fn`, or `symbol`), top file imports, enclosing class/struct fields & constructor state, and cross-workspace upstream caller windows.
 3. **Parametric Overconfidence & Scratch-File Pollution (`verify_probe` Tool)**
    - Mental simulation frequently slips on parity, boundary `<` vs `<=`, or language type quirks (`isinstance(True, int)` in Python, `URIError` / microtask ordering in JS/TS), while ad-hoc `write` calls pollute git repos with untracked test scripts.
-   - **Fix:** `verify_probe` executes self-contained `python`, `node` (with native TypeScript `.ts`/`.tsx`, `tsconfig` `paths`, and `checkTypes: true`), `bash`, or **`browser`** (`1920x1080` hardware-WebGL2 Playwright Chromium with in-process static serving, console/shader error & live FPS telemetry, and lossless PNG multimodal captures) against the workspace root and unconditionally cleans up ephemeral files.
+   - **Fix:** `verify_probe` executes self-contained `python`, `node` (with native TypeScript `.ts`/`.tsx`, `tsconfig` `paths`, and `checkTypes: true`), `bash`, or **`browser`** (`1920x1080` hardware-WebGL2 Playwright Chromium with in-process static serving, native-pixel zoomed ROI crops via `capture(label, { clip })`, quantitative pixel-gradient smoothness checks via `sampleTransect(x1, y1, x2, y2)`, console/shader error & live FPS telemetry, and lossless PNG multimodal captures) against the workspace root and unconditionally cleans up ephemeral files.
 4. **Anchoring Bias vs. Uncalibrated Red-Team Hallucinations (`adversarial_check` Tool)**
    - Single-sample variance causes anchoring on plausible errors (such as assuming `1/2` symmetry without a constraint-preserving involution, or using shallow `dict(ctx)` instead of `deepcopy`), while naive red-team prompts (*"assume a fatal flaw"*) invent speculative nits that break working code.
    - **Fix:** `adversarial_check` captures the authoritative raw user prompt on `before_agent_start` (so agent paraphrases cannot drop edge-case clauses) and fires parallel requests via `ctx.modelRegistry.streamSimple`:
      1. **Unanchored Blind Solver / Requirement Checklist** (solves or extracts every clause from scratch without seeing the candidate patch), and
      2. **Git-Hunk-Aware Grounded Verifier** (attaches file header imports/types plus `±40`-line numbered windows around every `git diff` hunk at any depth in modified files, alongside `git status --porcelain` discovery and unified diffs),
      gated by a conditional **Specification Arbitrator** (`CONFIRMED_DEFECT` vs `FALSE_ALARM_IGNORE`) that blocks false alarms before they can cause regressions.
-5. **Unverified Final Edits (`agent_before_settle` Guard + `qwen4-general` Skill)**
+5. **Unverified Final Edits & Multi-Turn Debugging Context Rot (`agent_before_settle` Guard, Cross-Turn Fix-Loop Breaker, `qwen4-general` & `qwen4-visual-debug` Skills)**
    - Tracks code modifications (`edit` / `write`) per run and triggers a one-shot verification reminder before final settlement if source files were modified without a subsequent passing `verify_probe` or test command.
+   - Breaks multi-turn constant-nudging loops (`v0.10.0`) by tracking consecutive `DEBUG_AUDIT` turns modifying the same file across user prompts (persisted out-of-band via `pi.appendEntry` with zero KV impact), flags `96K+`/`140K+` hybrid linear-attention context saturation and collapsed reasoning depth in the TUI footer (`[CTX-ROT ...: /compact]`), and provides an on-demand `qwen4-visual-debug` skill for 3D/shader/Canvas/CSS root-cause analysis.
 
 ---
 

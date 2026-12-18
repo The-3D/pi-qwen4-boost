@@ -1,5 +1,5 @@
 /**
- * Zero-residue headless browser & WebGL2 visual verification runner for `pi-qwen4-boost` (v0.8.0).
+ * Zero-residue headless browser & WebGL2 visual verification runner for `pi-qwen4-boost` (v0.10.0).
  *
  * Capabilities:
  * - Automatically builds (when `package.json` has `"build"` and `dist/` is missing or stale)
@@ -9,8 +9,9 @@
  *   instead of 1-2 FPS CPU SwiftShader.
  * - Captures uncaught `pageerror`s, `console.error`s, WebGL shader compile failures, HTTP >=400
  *   asset 404s, live `requestAnimationFrame` FPS, and pixel luminance/contrast diagnostics.
- * - Executes user interaction/assertion code (`page`, `url`, `assert`, `capture(label?)`)
- *   and returns lossless 1920x1080 PNG screenshots for multimodal visual inspection.
+ * - Executes user interaction/assertion code (`page`, `url`, `assert`, `capture(label?, opts?)`,
+ *   `sampleTransect(x1, y1, x2, y2, opts?)`) with native-pixel zoomed ROI crops (`clip` / `selector`)
+ *   and quantitative pixel-gradient / seam-sharpness measurements.
  */
 
 import { spawn, spawnSync } from "node:child_process";
@@ -24,12 +25,56 @@ import { fileURLToPath } from "node:url";
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(THIS_DIR, "..");
 
+export interface VisualCaptureClip {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
 export interface VisualCaptureImage {
 	label: string;
 	mimeType: "image/jpeg" | "image/png";
 	base64: string;
 	width: number;
 	height: number;
+	clip?: VisualCaptureClip;
+}
+
+export interface BrowserPixelTransectSample {
+	index: number;
+	t: number;
+	x: number;
+	y: number;
+	r: number;
+	g: number;
+	b: number;
+	luminance: number;
+	stepRgbDelta: number;
+	progress: number;
+}
+
+export interface BrowserPixelTransectResult {
+	label: string;
+	from: { x: number; y: number };
+	to: { x: number; y: number };
+	lengthPx: number;
+	steps: number;
+	stepPitchPx: number;
+	bandRadius: number;
+	startRgb: [number, number, number];
+	endRgb: [number, number, number];
+	endpointRgbDistance: number;
+	maxRgbSpan: number;
+	maxStepRgbDelta: number;
+	maxStepRgbPerPx: number;
+	meanStepRgbDelta: number;
+	p95StepRgbDelta: number;
+	sharpnessRatio: number;
+	transitionWidthPx: number;
+	regime: "uniform" | "smooth" | "moderate" | "sharp";
+	maxJumpAt: { x: number; y: number; t: number };
+	samples: BrowserPixelTransectSample[];
 }
 
 export interface BrowserVisualMetrics {
@@ -56,7 +101,252 @@ export interface BrowserProbeResult {
 	httpErrors: string[];
 	visualMetrics: BrowserVisualMetrics | null;
 	captures: VisualCaptureImage[];
+	transects: BrowserPixelTransectResult[];
 	formatted: string;
+}
+
+const COMPUTE_PIXEL_TRANSECT_JS = String.raw`function computePixelTransectCore(rawPoints, meta = {}) {
+	const n = Array.isArray(rawPoints) ? rawPoints.length : 0;
+	const label = (meta && meta.label) || "transect";
+	const bandRadius = Math.max(0, Math.round((meta && meta.bandRadius) ?? 1));
+	if (n === 0) {
+		return {
+			label,
+			from: (meta && meta.from) || { x: 0, y: 0 },
+			to: (meta && meta.to) || { x: 0, y: 0 },
+			lengthPx: 0,
+			steps: 0,
+			stepPitchPx: 0,
+			bandRadius,
+			startRgb: [0, 0, 0],
+			endRgb: [0, 0, 0],
+			endpointRgbDistance: 0,
+			maxRgbSpan: 0,
+			maxStepRgbDelta: 0,
+			maxStepRgbPerPx: 0,
+			meanStepRgbDelta: 0,
+			p95StepRgbDelta: 0,
+			sharpnessRatio: 0,
+			transitionWidthPx: 0,
+			regime: "uniform",
+			maxJumpAt: { x: 0, y: 0, t: 0 },
+			samples: [],
+		};
+	}
+
+	const first = rawPoints[0];
+	const last = rawPoints[n - 1];
+	const from = (meta && meta.from) || { x: Math.round(first.x * 10) / 10, y: Math.round(first.y * 10) / 10 };
+	const to = (meta && meta.to) || { x: Math.round(last.x * 10) / 10, y: Math.round(last.y * 10) / 10 };
+	const totalLen = Math.hypot(to.x - from.x, to.y - from.y);
+	const stepPitchPx = n > 1 ? totalLen / (n - 1) : 0;
+
+	const startRgb = [
+		Math.round(first.r * 10) / 10,
+		Math.round(first.g * 10) / 10,
+		Math.round(first.b * 10) / 10,
+	];
+	const endRgb = [
+		Math.round(last.r * 10) / 10,
+		Math.round(last.g * 10) / 10,
+		Math.round(last.b * 10) / 10,
+	];
+	const endpointDist = Math.hypot(last.r - first.r, last.g - first.g, last.b - first.b);
+
+	let peakIdx = n - 1;
+	let maxSpanFromStart = 0;
+	for (let i = 0; i < n; i++) {
+		const p = rawPoints[i];
+		const d = Math.hypot(p.r - first.r, p.g - first.g, p.b - first.b);
+		if (d > maxSpanFromStart) {
+			maxSpanFromStart = d;
+			peakIdx = i;
+		}
+	}
+	let maxPairwiseSpan = maxSpanFromStart;
+	const peakPt = rawPoints[peakIdx];
+	for (let i = 0; i < n; i++) {
+		const p = rawPoints[i];
+		const d = Math.hypot(p.r - peakPt.r, p.g - peakPt.g, p.b - peakPt.b);
+		if (d > maxPairwiseSpan) maxPairwiseSpan = d;
+	}
+
+	const usePeakRef = endpointDist < Math.max(12, 0.35 * maxSpanFromStart) && maxSpanFromStart >= 10 && peakIdx > 0;
+	const targetPt = usePeakRef ? peakPt : last;
+	const evalEndIdx = usePeakRef ? peakIdx : n - 1;
+	const refDx = targetPt.r - first.r;
+	const refDy = targetPt.g - first.g;
+	const refDz = targetPt.b - first.b;
+	const refLenSq = refDx * refDx + refDy * refDy + refDz * refDz;
+	const referenceSpan = Math.max(endpointDist, maxPairwiseSpan);
+
+	const stepDeltas = [];
+	let maxStepRgbDelta = 0;
+	let maxJumpIdx = 0;
+	const rawProgress = new Array(n).fill(0);
+	const samples = [];
+
+	for (let i = 0; i < n; i++) {
+		const p = rawPoints[i];
+		const t = n > 1 ? i / (n - 1) : 0;
+		const lum = 0.2126 * p.r + 0.7152 * p.g + 0.0722 * p.b;
+		let stepDelta = 0;
+		if (i > 0) {
+			const prev = rawPoints[i - 1];
+			stepDelta = Math.hypot(p.r - prev.r, p.g - prev.g, p.b - prev.b);
+			stepDeltas.push(stepDelta);
+			if (stepDelta > maxStepRgbDelta) {
+				maxStepRgbDelta = stepDelta;
+				maxJumpIdx = i;
+			}
+		}
+		const prog =
+			refLenSq > 1e-6
+				? Math.max(0, Math.min(1, ((p.r - first.r) * refDx + (p.g - first.g) * refDy + (p.b - first.b) * refDz) / refLenSq))
+				: 0;
+		rawProgress[i] = prog;
+		samples.push({
+			index: i,
+			t: Math.round(t * 1000) / 1000,
+			x: Math.round(p.x * 10) / 10,
+			y: Math.round(p.y * 10) / 10,
+			r: Math.round(p.r * 10) / 10,
+			g: Math.round(p.g * 10) / 10,
+			b: Math.round(p.b * 10) / 10,
+			luminance: Math.round(lum * 10) / 10,
+			stepRgbDelta: Math.round(stepDelta * 100) / 100,
+			progress: Math.round(prog * 1000) / 1000,
+		});
+	}
+
+	// 3-tap median filter rejects isolated 1-sample texture grain spikes while preserving 1-step Heaviside edges
+	const medProg = new Array(n).fill(0);
+	for (let i = 0; i < n; i++) {
+		const a = rawProgress[Math.max(0, i - 1)];
+		const b = rawProgress[i];
+		const c = rawProgress[Math.min(n - 1, i + 1)];
+		medProg[i] = a + b + c - Math.min(a, b, c) - Math.max(a, b, c);
+	}
+
+	let transitionWidthPx = 0;
+	if (referenceSpan >= 10 && evalEndIdx >= 1 && stepPitchPx > 0) {
+		let midIdx = -1;
+		for (let i = 1; i <= evalEndIdx; i++) {
+			if ((medProg[i - 1] <= 0.5 && medProg[i] >= 0.5) || (medProg[i - 1] >= 0.5 && medProg[i] <= 0.5)) {
+				if (midIdx < 0 || samples[i].stepRgbDelta > samples[midIdx].stepRgbDelta) {
+					midIdx = i;
+				}
+			}
+		}
+		if (midIdx < 0) {
+			let bestDist = Infinity;
+			for (let i = 0; i <= evalEndIdx; i++) {
+				const d = Math.abs(medProg[i] - 0.5);
+				if (d < bestDist) {
+					bestDist = d;
+					midIdx = i;
+				}
+			}
+		}
+
+		let pos10 = 0;
+		let found10 = false;
+		for (let i = midIdx; i >= 1; i--) {
+			const pPrev = medProg[i - 1];
+			const pCur = medProg[i];
+			if (pPrev <= 0.1) {
+				const frac = pCur > pPrev ? Math.max(0, Math.min(1, (0.1 - pPrev) / (pCur - pPrev))) : 0;
+				pos10 = i - 1 + frac;
+				found10 = true;
+				break;
+			}
+		}
+		if (!found10) pos10 = 0;
+
+		let pos90 = evalEndIdx;
+		let found90 = false;
+		for (let i = Math.max(1, midIdx); i <= evalEndIdx; i++) {
+			const pPrev = medProg[i - 1];
+			const pCur = medProg[i];
+			if (pCur >= 0.9) {
+				const frac = pCur > pPrev ? Math.max(0, Math.min(1, (0.9 - pPrev) / (pCur - pPrev))) : 1;
+				pos90 = i - 1 + frac;
+				found90 = true;
+				break;
+			}
+		}
+		if (!found90) pos90 = evalEndIdx;
+
+		transitionWidthPx = Math.max(0, (pos90 - pos10) * stepPitchPx);
+	}
+
+	const meanStep =
+		stepDeltas.length > 0 ? stepDeltas.reduce((acc, v) => acc + v, 0) / stepDeltas.length : 0;
+	const sortedSteps = [...stepDeltas].sort((a, b) => a - b);
+	const p95Step =
+		sortedSteps.length > 0
+			? sortedSteps[Math.min(sortedSteps.length - 1, Math.floor(sortedSteps.length * 0.95))]
+			: 0;
+	const sharpnessRatio =
+		referenceSpan >= 10 ? Math.min(1, maxStepRgbDelta / Math.max(1, referenceSpan)) : 0;
+	const maxStepRgbPerPx = stepPitchPx > 1e-6 ? maxStepRgbDelta / stepPitchPx : maxStepRgbDelta;
+
+	let regime;
+	if (referenceSpan < 10) {
+		regime = "uniform";
+	} else if (sharpnessRatio >= 0.35 || transitionWidthPx < Math.max(6, stepPitchPx * 1.6)) {
+		regime = "sharp";
+	} else if (sharpnessRatio >= 0.16 || transitionWidthPx < 22) {
+		regime = "moderate";
+	} else {
+		regime = "smooth";
+	}
+
+	const jumpSample = samples[maxJumpIdx] || samples[0];
+	return {
+		label,
+		from,
+		to,
+		lengthPx: Math.round(totalLen * 10) / 10,
+		steps: n,
+		stepPitchPx: Math.round(stepPitchPx * 100) / 100,
+		bandRadius,
+		startRgb,
+		endRgb,
+		endpointRgbDistance: Math.round(endpointDist * 10) / 10,
+		maxRgbSpan: Math.round(referenceSpan * 10) / 10,
+		maxStepRgbDelta: Math.round(maxStepRgbDelta * 10) / 10,
+		maxStepRgbPerPx: Math.round(maxStepRgbPerPx * 100) / 100,
+		meanStepRgbDelta: Math.round(meanStep * 10) / 10,
+		p95StepRgbDelta: Math.round(p95Step * 10) / 10,
+		sharpnessRatio: Math.round(sharpnessRatio * 1000) / 1000,
+		transitionWidthPx: Math.round(transitionWidthPx * 10) / 10,
+		regime,
+		maxJumpAt: { x: jumpSample.x, y: jumpSample.y, t: jumpSample.t },
+		samples,
+	};
+}`;
+
+const computePixelTransectCoreFn = new Function(`return (${COMPUTE_PIXEL_TRANSECT_JS});`)() as (
+	rawPoints: ReadonlyArray<{ x: number; y: number; r: number; g: number; b: number }>,
+	meta?: {
+		label?: string;
+		from?: { x: number; y: number };
+		to?: { x: number; y: number };
+		bandRadius?: number;
+	},
+) => BrowserPixelTransectResult;
+
+export function computePixelTransectMetrics(
+	rawPoints: ReadonlyArray<{ x: number; y: number; r: number; g: number; b: number }>,
+	meta: {
+		label?: string;
+		from?: { x: number; y: number };
+		to?: { x: number; y: number };
+		bandRadius?: number;
+	} = {},
+): BrowserPixelTransectResult {
+	return computePixelTransectCoreFn(rawPoints, meta);
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -292,6 +582,7 @@ export async function runBrowserVisualProbe(options: {
 			httpErrors: [],
 			visualMetrics: null,
 			captures: [],
+			transects: [],
 			formatted: `[verify_probe runtime=browser exit=1]\n--- stderr ---\n${msg}`,
 		};
 	}
@@ -316,6 +607,7 @@ export async function runBrowserVisualProbe(options: {
 			httpErrors: [],
 			visualMetrics: null,
 			captures: [],
+			transects: [],
 			formatted: `[verify_probe runtime=browser exit=1 (build failed)]\n--- stderr ---\n${buildInfo.buildError}`,
 		};
 	}
@@ -352,6 +644,23 @@ const pageErrors = [];
 const shaderErrors = [];
 const httpErrors = [];
 const captures = [];
+const rawTransects = [];
+
+function readPngDimensions(buf, fallbackW, fallbackH) {
+  if (buf && buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  return { width: fallbackW, height: fallbackH };
+}
+
+function clampViewportClip(rawClip, vpW = 1920, vpH = 1080) {
+  if (!rawClip || typeof rawClip !== "object") return undefined;
+  const x = Math.max(0, Math.min(vpW - 16, Math.round(Number(rawClip.x) || 0)));
+  const y = Math.max(0, Math.min(vpH - 16, Math.round(Number(rawClip.y) || 0)));
+  const width = Math.max(16, Math.min(vpW - x, Math.round(Number(rawClip.width) || vpW - x)));
+  const height = Math.max(16, Math.min(vpH - y, Math.round(Number(rawClip.height) || vpH - y)));
+  return { x, y, width, height };
+}
 
 async function launchBrowser() {
   for (const glArgs of [
@@ -404,18 +713,117 @@ try {
     }
   });
 
-  async function capture(label = \`shot_\${captures.length + 1}\`) {
-    if (captures.length >= 3) return captures[captures.length - 1];
-    const buf = await page.screenshot({ type: "png" });
+  async function resolveCaptureClip(options) {
+    if (!options) return undefined;
+    if (typeof options === "string") {
+      if (options === "center") return { x: 720, y: 300, width: 480, height: 480 };
+      if (options === "center-tight") return { x: 800, y: 380, width: 320, height: 320 };
+      const box = await page.locator(options).first().boundingBox().catch(() => null);
+      return box ? clampViewportClip(box) : undefined;
+    }
+    if (typeof options === "object") {
+      if (options.clip === "center") return { x: 720, y: 300, width: 480, height: 480 };
+      if (options.clip === "center-tight") return { x: 800, y: 380, width: 320, height: 320 };
+      if (typeof options.clip === "string") {
+        const box = await page.locator(options.clip).first().boundingBox().catch(() => null);
+        return box ? clampViewportClip(box) : undefined;
+      }
+      if (options.clip && typeof options.clip === "object") {
+        return clampViewportClip(options.clip);
+      }
+      if (typeof options.selector === "string" && options.selector.trim()) {
+        const box = await page.locator(options.selector.trim()).first().boundingBox().catch(() => null);
+        return box ? clampViewportClip(box) : undefined;
+      }
+      if (typeof options.x === "number" && typeof options.y === "number" && typeof options.width === "number" && typeof options.height === "number") {
+        return clampViewportClip(options);
+      }
+    }
+    return undefined;
+  }
+
+  async function capture(label = \`shot_\${captures.length + 1}\`, options = undefined) {
+    if (captures.length >= 4) return captures[captures.length - 1];
+    const clip = await resolveCaptureClip(options);
+    const buf = await page.screenshot(clip ? { type: "png", clip } : { type: "png" });
+    const dims = readPngDimensions(buf, clip ? clip.width : 1920, clip ? clip.height : 1080);
     const item = {
       label: String(label),
       mimeType: "image/png",
       base64: buf.toString("base64"),
-      width: 1920,
-      height: 1080,
+      width: dims.width,
+      height: dims.height,
+      ...(clip ? { clip } : {}),
     };
     captures.push(item);
     return item;
+  }
+
+  const computeTransectFn = ${COMPUTE_PIXEL_TRANSECT_JS};
+
+  async function sampleTransect(x1, y1, x2, y2, options = {}) {
+    const steps = Math.max(8, Math.min(512, Math.round(Number(options?.steps) || 64)));
+    const bandRadius = Math.max(0, Math.min(16, Math.round(options?.bandRadius ?? 1)));
+    const label = String(options?.label || \`transect_\${rawTransects.length + 1}\`);
+    const shotBuf = await page.screenshot({ type: "png" });
+    const b64 = shotBuf.toString("base64");
+    const rawPoints = await page.evaluate(
+      async ({ b64, x1, y1, x2, y2, steps, bandRadius }) => {
+        const img = new Image();
+        img.src = "data:image/png;base64," + b64;
+        await img.decode();
+        const w = img.naturalWidth || 1920;
+        const h = img.naturalHeight || 1080;
+        const c = document.createElement("canvas");
+        c.width = w;
+        c.height = h;
+        const ctx = c.getContext("2d", { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0, w, h);
+        const data = ctx.getImageData(0, 0, w, h).data;
+
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const len = Math.hypot(dx, dy);
+        const nx = len > 1e-6 ? -dy / len : 0;
+        const ny = len > 1e-6 ? dx / len : 1;
+
+        const pts = [];
+        for (let i = 0; i < steps; i++) {
+          const t = steps > 1 ? i / (steps - 1) : 0;
+          const px = x1 + dx * t;
+          const py = y1 + dy * t;
+          let rSum = 0, gSum = 0, bSum = 0, cnt = 0;
+          for (let b = -bandRadius; b <= bandRadius; b++) {
+            const sx = Math.max(0, Math.min(w - 1, Math.round(px + nx * b)));
+            const sy = Math.max(0, Math.min(h - 1, Math.round(py + ny * b)));
+            const off = (sy * w + sx) * 4;
+            rSum += data[off];
+            gSum += data[off + 1];
+            bSum += data[off + 2];
+            cnt++;
+          }
+          pts.push({
+            x: Math.max(0, Math.min(w - 1, px)),
+            y: Math.max(0, Math.min(h - 1, py)),
+            r: rSum / Math.max(1, cnt),
+            g: gSum / Math.max(1, cnt),
+            b: bSum / Math.max(1, cnt),
+          });
+        }
+        return pts;
+      },
+      { b64, x1: Number(x1) || 0, y1: Number(y1) || 0, x2: Number(x2) || 0, y2: Number(y2) || 0, steps, bandRadius },
+    );
+    const result = computeTransectFn(rawPoints, {
+      label,
+      from: { x: Number(x1) || 0, y: Number(y1) || 0 },
+      to: { x: Number(x2) || 0, y: Number(y2) || 0 },
+      bandRadius,
+    });
+    if (rawTransects.length < 8) {
+      rawTransects.push(result);
+    }
+    return result;
   }
 
   if (DEFAULT_URL !== "about:blank") {
@@ -425,13 +833,22 @@ try {
 
   const url = DEFAULT_URL;
   // Execute user browser probe body
-  const userFn = async ({ page, context, url, capture, assert }) => {
+  const userFn = async ({ page, context, url, capture, sampleTransect, assert }) => {
 ${options.code}
   };
-  await userFn({ page, context, url, capture, assert });
+  await userFn({ page, context, url, capture, sampleTransect, assert });
 
   if (captures.length === 0 && page.url() !== "about:blank") {
     await capture("initial_view");
+  }
+
+  // Prefer an unclipped full-viewport screenshot for whole-scene exposure telemetry so dark zoomed crops don't trigger false scene warnings
+  let fullFrameShot = [...captures].reverse().find((c) => !c.clip) || null;
+  if (!fullFrameShot && page.url() !== "about:blank") {
+    const fullBuf = await page.screenshot({ type: "png" }).catch(() => null);
+    if (fullBuf) {
+      fullFrameShot = { mimeType: "image/png", base64: fullBuf.toString("base64") };
+    }
   }
 
   // Measure live requestAnimationFrame FPS & visual luminance stats if page is open
@@ -510,7 +927,7 @@ ${options.code}
         inputs: document.querySelectorAll("input, select, textarea").length,
         metrics,
       };
-    }, captures[captures.length - 1] || null);
+    }, fullFrameShot || captures[captures.length - 1] || null);
 
     fps = diag.fps || 0;
     gpuRenderer = diag.gpuRenderer || "";
@@ -538,6 +955,7 @@ fs.writeFileSync(
     httpErrors,
     visualMetrics,
     captures,
+    transects: rawTransects,
   }),
   "utf8",
 );
@@ -624,6 +1042,7 @@ process.exit(exitCode);
 			httpErrors: string[];
 			visualMetrics: BrowserVisualMetrics | null;
 			captures: VisualCaptureImage[];
+			transects?: BrowserPixelTransectResult[];
 		} | null = null;
 
 		if (fs.existsSync(tmpOutJson)) {
@@ -642,6 +1061,7 @@ process.exit(exitCode);
 		const httpErrors = parsed?.httpErrors ?? [];
 		const visualMetrics = parsed?.visualMetrics ?? null;
 		const captures = parsed?.captures ?? [];
+		const transects = parsed?.transects ?? [];
 		const effectiveExit =
 			childRes.timedOut || childRes.aborted
 				? 1
@@ -670,6 +1090,14 @@ process.exit(exitCode);
 				`Visual Telemetry: nonBlack=${visualMetrics.nonBlackPct}%, colorBuckets=${visualMetrics.distinctColorBuckets}, luminance(p05=${visualMetrics.luminanceP05}, p50=${visualMetrics.luminanceP50}, p95=${visualMetrics.luminanceP95})`,
 			);
 		}
+		if (transects.length > 0) {
+			lines.push(`Pixel Transects (${transects.length}):`);
+			for (const tr of transects.slice(0, 6)) {
+				lines.push(
+					`  - ${tr.label} (${tr.from.x},${tr.from.y})->(${tr.to.x},${tr.to.y}) len=${tr.lengthPx}px [${tr.regime}]: span=${tr.maxRgbSpan}, maxStepRgb=${tr.maxStepRgbDelta} (${tr.maxStepRgbPerPx}/px @${tr.maxJumpAt.x},${tr.maxJumpAt.y}), p95Step=${tr.p95StepRgbDelta}, sharpnessRatio=${tr.sharpnessRatio}, transitionWidth10_90=${tr.transitionWidthPx}px`,
+				);
+			}
+		}
 		if (fps > 0 && fps < 2) {
 			lines.push(
 				`[Browser Stall Warning] Render loop measured < 2 FPS (${fps} FPS). Check for synchronous main-thread blocking inside requestAnimationFrame.`,
@@ -696,7 +1124,14 @@ process.exit(exitCode);
 			lines.push(`--- stderr ---\n${combinedErr.slice(0, 6000)}`);
 		}
 		if (captures.length > 0) {
-			lines.push(`Captured Screenshots: ${captures.map((c) => c.label).join(", ")} (attached as image block(s) when model supports vision)`);
+			const capDesc = captures
+				.map((c) =>
+					c.clip
+						? `${c.label} (${c.width}x${c.height} crop@${c.clip.x},${c.clip.y})`
+						: `${c.label} (${c.width}x${c.height})`,
+				)
+				.join(", ");
+			lines.push(`Captured Screenshots: ${capDesc} (attached as image block(s) when model supports vision)`);
 		}
 
 		return {
@@ -714,6 +1149,7 @@ process.exit(exitCode);
 			httpErrors,
 			visualMetrics,
 			captures,
+			transects,
 			formatted: lines.join("\n"),
 		};
 	} finally {

@@ -17,12 +17,15 @@ import {
 	canonicalizeToolCallSignature,
 	captureGitDirtyAbsPaths,
 	collectWorkspaceCodeSnapshot,
+	commitCompletedTurnDebugStreak,
 	computeTargetMaxTokens,
 	consumePostCompactionSpecAnchor,
 	countPayloadToolResults,
 	createInitialPerRunVerificationState,
 	estimatePayloadPromptTokens,
 	evaluateConsecutiveEditFailure,
+	evaluateContextRotStatus,
+	evaluateCrossTurnFixLoop,
 	evaluateDuplicateToolCallGuard,
 	evaluateEditThrash,
 	evaluatePreMaterializationProbe,
@@ -42,6 +45,12 @@ import {
 	shouldRunPreSettleCheck,
 	type DuplicateCallGuardState,
 } from "../extensions/qwen4-boost.ts";
+import {
+	computePixelTransectMetrics,
+	findChromiumExecutable,
+	resolvePlaywrightModulePath,
+	runBrowserVisualProbe,
+} from "../src/browser-probe.ts";
 import { runEphemeralProbe } from "../src/probe-runner.ts";
 import { outlineFile, parseSymbolQuery, sliceSymbol, sliceSymbols } from "../src/slice-engine.ts";
 
@@ -2578,5 +2587,435 @@ describe("v0.9.0 zero-heuristic multi-turn transcript digest router & persistent
 			PHASE_CLASSIFIER_SYSTEM_PROMPT,
 			/keep DEBUG_AUDIT throughout diagnosing, editing, and verifying that fix/,
 		);
+	});
+});
+
+describe("v0.10.0 zoomed ROI crops, pixel-gradient transects, cross-turn fix-loop breaker & context-rot guard", () => {
+	it("distinguishes sharp seams (even with distant texture grain spikes), smooth iso-luminant ramps, and uniform regions in computePixelTransectMetrics", () => {
+		// 1. Hard 1-step seam at x=100 across a 200px transect (51 samples, 4px pitch), with a synthetic grain spike at x=16
+		const sharpPts = Array.from({ length: 51 }, (_, i) => {
+			const x = i * 4;
+			if (i === 4) {
+				// Isolated bright grass-blade outlier far from the seam
+				return { x, y: 100, r: 95, g: 135, b: 85 };
+			}
+			const isRock = x >= 100;
+			return isRock
+				? { x, y: 100, r: 150, g: 146, b: 142 }
+				: { x, y: 100, r: 48, g: 112, b: 44 };
+		});
+		const sharpRes = computePixelTransectMetrics(sharpPts, { label: "hard_seam" });
+		assert.equal(sharpRes.regime, "sharp");
+		assert.ok(sharpRes.sharpnessRatio > 0.85, `expected high sharpnessRatio, got ${sharpRes.sharpnessRatio}`);
+		assert.ok(
+			sharpRes.transitionWidthPx < 6,
+			`expected narrow transitionWidthPx immune to x=16 outlier, got ${sharpRes.transitionWidthPx}`,
+		);
+		assert.equal(sharpRes.maxJumpAt.x, 100);
+
+		// 2. Smooth 100px iso-luminant blend from green grass [40, 130, 50] (lum~105) to brown soil [155, 102, 55] (lum~110)
+		const smoothPts = Array.from({ length: 81 }, (_, i) => {
+			const x = i * 2.5; // 0..200px
+			const blend = Math.max(0, Math.min(1, (x - 50) / 100)); // 100px ramp from x=50..150 -> 10%..90% = 80px
+			return {
+				x,
+				y: 200,
+				r: 40 + (155 - 40) * blend,
+				g: 130 + (102 - 130) * blend,
+				b: 50 + (55 - 50) * blend,
+			};
+		});
+		const smoothRes = computePixelTransectMetrics(smoothPts, { label: "iso_lum_blend" });
+		assert.equal(smoothRes.regime, "smooth");
+		assert.ok(smoothRes.sharpnessRatio < 0.08, `expected low sharpnessRatio, got ${smoothRes.sharpnessRatio}`);
+		assert.ok(
+			smoothRes.transitionWidthPx >= 75 && smoothRes.transitionWidthPx <= 85,
+			`expected ~80px 10..90 transition width on 100px iso-luminant ramp, got ${smoothRes.transitionWidthPx}`,
+		);
+
+		// 3. Flat uniform region
+		const uniformPts = Array.from({ length: 32 }, (_, i) => ({
+			x: i * 4,
+			y: 50,
+			r: 80 + (i % 2),
+			g: 90,
+			b: 75,
+		}));
+		const uniformRes = computePixelTransectMetrics(uniformPts, { label: "flat_patch" });
+		assert.equal(uniformRes.regime, "uniform");
+		assert.equal(uniformRes.transitionWidthPx, 0);
+		assert.equal(uniformRes.sharpnessRatio, 0);
+	});
+
+	it("captures native-pixel zoomed ROI crops and measures live canvas sharp vs smooth seams in runBrowserVisualProbe", async (t) => {
+		if (!findChromiumExecutable() || !resolvePlaywrightModulePath(process.cwd())) {
+			t.skip("Playwright/Chromium not installed on host");
+			return;
+		}
+		const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-browser-transect-"));
+		try {
+			fs.writeFileSync(
+				path.join(wsDir, "index.html"),
+				`<!doctype html>
+<html>
+<body style="margin:0;overflow:hidden;background:#111">
+<canvas id="c" width="1920" height="1080" style="display:block;width:1920px;height:1080px"></canvas>
+<script>
+const c = document.getElementById("c");
+const ctx = c.getContext("2d");
+// Top half (y=0..540): hard step seam at x=960
+ctx.fillStyle = "rgb(45, 120, 45)";
+ctx.fillRect(0, 0, 960, 540);
+ctx.fillStyle = "rgb(155, 148, 140)";
+ctx.fillRect(960, 0, 960, 540);
+// Bottom half (y=540..1080): smooth 160px gradient transition centered at x=960 (x=880..1040)
+const grad = ctx.createLinearGradient(880, 0, 1040, 0);
+grad.addColorStop(0, "rgb(45, 120, 45)");
+grad.addColorStop(1, "rgb(155, 148, 140)");
+ctx.fillStyle = grad;
+ctx.fillRect(0, 540, 1920, 540);
+</script>
+</body>
+</html>`,
+				"utf8",
+			);
+
+			const res = await runBrowserVisualProbe({
+				cwd: wsDir,
+				code: `
+const topSeam = await sampleTransect(820, 260, 1100, 260, { steps: 71, label: "top_hard_seam" });
+const botBlend = await sampleTransect(820, 800, 1100, 800, { steps: 71, label: "bottom_smooth_blend" });
+assert.equal(topSeam.regime, "sharp");
+assert.equal(botBlend.regime, "smooth");
+assert.ok(botBlend.transitionWidthPx > topSeam.transitionWidthPx * 6);
+const full = await capture("overview");
+const tight = await capture("seam_center", { clip: "center-tight" });
+const custom = await capture("seam_box", { clip: { x: topSeam.maxJumpAt.x - 120, y: 140, width: 240, height: 180 } });
+assert.equal(full.width, 1920);
+assert.equal(full.height, 1080);
+assert.equal(tight.width, 320);
+assert.equal(tight.height, 320);
+assert.equal(custom.width, 240);
+assert.equal(custom.height, 180);
+`,
+			});
+
+			assert.equal(res.exitCode, 0, res.formatted);
+			assert.equal(res.captures.length, 3);
+			assert.equal(res.captures[0]?.width, 1920);
+			assert.equal(res.captures[1]?.width, 320);
+			assert.equal(res.captures[2]?.width, 240);
+			assert.equal(res.transects.length, 2);
+			assert.equal(res.transects[0]?.regime, "sharp");
+			assert.equal(res.transects[1]?.regime, "smooth");
+			assert.match(res.formatted, /Pixel Transects \(2\):/);
+			assert.match(res.formatted, /top_hard_seam.*\[sharp\]/);
+			assert.match(res.formatted, /bottom_smooth_blend.*\[smooth\]/);
+			assert.match(res.formatted, /seam_center \(320x320 crop@800,380\)/);
+		} finally {
+			fs.rmSync(wsDir, { recursive: true, force: true });
+		}
+	});
+
+	it("tracks cross-turn DEBUG_AUDIT streaks without false positives after CREATIVE_DESIGN feature turns, and evaluates context-rot tiers", () => {
+		const st = createInitialPerRunVerificationState();
+
+		// 3 CREATIVE_DESIGN turns editing src/terrain.glsl should keep consecutiveDebugTurnsByFile at 0
+		for (let turn = 1; turn <= 3; turn++) {
+			st.lastModelSelectedPhase = "CREATIVE_DESIGN";
+			st.currentPhase = "CREATIVE_DESIGN";
+			resetPerRunVerificationState(st);
+			st.activeTurnWasDebug = false;
+			st.currentTurnEditedFiles.add("src/terrain.glsl");
+			st.turnStreakCommitted = false;
+			commitCompletedTurnDebugStreak(st);
+			assert.equal(st.consecutiveDebugTurnsByFile.size, 0);
+		}
+
+		// Turn 4: First DEBUG_AUDIT attempt on src/terrain.glsl -> 0 prior debug turns -> NO warning
+		st.lastModelSelectedPhase = "DEBUG_AUDIT";
+		st.currentPhase = "DEBUG_AUDIT";
+		resetPerRunVerificationState(st);
+		st.activeTurnWasDebug = true;
+		assert.equal(
+			evaluateCrossTurnFixLoop(
+				"src/terrain.glsl",
+				st.consecutiveDebugTurnsByFile.get("src/terrain.glsl") ?? 0,
+				st.crossTurnResetWarnedFiles,
+				{ phase: "DEBUG_AUDIT" },
+			),
+			null,
+		);
+		st.currentTurnEditedFiles.add("src/terrain.glsl");
+		st.turnStreakCommitted = false;
+		commitCompletedTurnDebugStreak(st);
+		assert.equal(st.consecutiveDebugTurnsByFile.get("src/terrain.glsl"), 1);
+
+		// Turn 5: Second consecutive DEBUG_AUDIT attempt -> Tier 1 Cross-Turn Root-Cause Checkpoint (once per turn)
+		resetPerRunVerificationState(st);
+		st.activeTurnWasDebug = true;
+		const warnAttempt2 = evaluateCrossTurnFixLoop(
+			"src/terrain.glsl",
+			st.consecutiveDebugTurnsByFile.get("src/terrain.glsl") ?? 0,
+			st.crossTurnResetWarnedFiles,
+			{ phase: "DEBUG_AUDIT" },
+		);
+		assert.ok(warnAttempt2);
+		assert.match(warnAttempt2, /\[Cross-Turn Root-Cause Checkpoint — Attempt #2 on `src\/terrain\.glsl`\]/);
+		assert.match(warnAttempt2, /sampleTransect/);
+		// Second touch in the same turn does not spam
+		assert.equal(
+			evaluateCrossTurnFixLoop(
+				"src/terrain.glsl",
+				st.consecutiveDebugTurnsByFile.get("src/terrain.glsl") ?? 0,
+				st.crossTurnResetWarnedFiles,
+				{ phase: "DEBUG_AUDIT" },
+			),
+			null,
+		);
+		st.currentTurnEditedFiles.add("src/terrain.glsl");
+		st.turnStreakCommitted = false;
+		commitCompletedTurnDebugStreak(st);
+		assert.equal(st.consecutiveDebugTurnsByFile.get("src/terrain.glsl"), 2);
+
+		// Turn 6: Third consecutive DEBUG_AUDIT attempt at 152k tokens -> Tier 2 Multi-Turn Fix-Loop Breaker + deep-context note
+		resetPerRunVerificationState(st);
+		st.activeTurnWasDebug = true;
+		const warnAttempt3 = evaluateCrossTurnFixLoop(
+			"src/terrain.glsl",
+			st.consecutiveDebugTurnsByFile.get("src/terrain.glsl") ?? 0,
+			st.crossTurnResetWarnedFiles,
+			{ phase: "DEBUG_AUDIT", contextTokens: 152_000, shallowThinkingStreak: 3 },
+		);
+		assert.ok(warnAttempt3);
+		assert.match(warnAttempt3, /\[Multi-Turn Fix-Loop Breaker — Attempt #3 on `src\/terrain\.glsl`/);
+		assert.match(warnAttempt3, /152k tokens/);
+
+		// Context-rot tiers
+		assert.equal(evaluateContextRotStatus({ contextTokens: 64_000, shallowThinkingStreak: 0 }).tier, 0);
+		const tier1 = evaluateContextRotStatus({ contextTokens: 104_000, shallowThinkingStreak: 0 });
+		assert.equal(tier1.tier, 1);
+		assert.match(tier1.footerBadge, /CTX 104k/);
+		const tier2Collapsed = evaluateContextRotStatus({
+			contextTokens: 104_000,
+			shallowThinkingStreak: 2,
+			lastReasoningTokens: 195,
+		});
+		assert.equal(tier2Collapsed.tier, 2);
+		assert.match(tier2Collapsed.footerBadge, /CTX-ROT 104k/);
+		assert.match(tier2Collapsed.modelFocusNotice ?? "", /~195 tokens/);
+	});
+
+	it("persists cross-turn DEBUG_AUDIT streaks across multi-process pi --session-id runs via appendEntry with 0 KV-prefix mutation, and resets on CREATIVE_DESIGN", async () => {
+		const pkgRoot = path.resolve(import.meta.dirname, "..");
+		const piBin = path.join(pkgRoot, "node_modules", ".bin", "pi");
+		const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-v010-ws-"));
+		const agDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-e2e-v010-ag-"));
+		const sessDir = path.join(agDir, "sessions");
+		fs.mkdirSync(sessDir, { recursive: true });
+		fs.writeFileSync(path.join(wsDir, "blend.ts"), "export const k = 0.2;\n", "utf8");
+
+		const systemPrompts: string[] = [];
+		const toolOutputsSeenByModel: string[] = [];
+		let mainStepInRun = 0;
+
+		const buildSseText = (id: string, text: string) => {
+			const chunks = [
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
+				},
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+					usage: { prompt_tokens: 200, completion_tokens: 16, total_tokens: 216 },
+				},
+			];
+			return `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`;
+		};
+
+		const buildSseToolCall = (id: string, name: string, argsObj: Record<string, unknown>) => {
+			const chunks = [
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [
+						{
+							index: 0,
+							delta: {
+								role: "assistant",
+								tool_calls: [
+									{
+										index: 0,
+										id: `call_${id}`,
+										type: "function",
+										function: { name, arguments: JSON.stringify(argsObj) },
+									},
+								],
+							},
+							finish_reason: null,
+						},
+					],
+				},
+				{
+					id: `chatcmpl-${id}`,
+					object: "chat.completion.chunk",
+					created: 1700000000,
+					model: "qwen4-35b",
+					choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+					usage: { prompt_tokens: 200, completion_tokens: 24, total_tokens: 224 },
+				},
+			];
+			return `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`;
+		};
+
+		let activeRunNo = 0;
+		const server = http.createServer((req, res) => {
+			let body = "";
+			req.on("data", (c) => {
+				body += c;
+			});
+			req.on("end", () => {
+				const parsed = JSON.parse(body) as Record<string, unknown>;
+				const msgs = (parsed.messages as Array<Record<string, unknown>> | undefined) ?? [];
+				const msgsJson = JSON.stringify(msgs);
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+
+				if (msgsJson.includes("execution-phase controller")) {
+					const digest = String(msgs[1]?.content ?? "");
+					const phase = digest.includes("User [LATEST]: add a sunrise sky")
+						? "PHASE: CREATIVE_DESIGN"
+						: "PHASE: DEBUG_AUDIT";
+					res.end(buildSseText(`judge_${activeRunNo}`, phase));
+					return;
+				}
+
+				systemPrompts.push(String(msgs[0]?.content ?? ""));
+				const lastMsg = msgs[msgs.length - 1];
+				if (lastMsg && (lastMsg.role === "tool" || lastMsg.role === "toolResult")) {
+					toolOutputsSeenByModel.push(`run${activeRunNo}:${JSON.stringify(lastMsg.content)}`);
+				}
+
+				mainStepInRun += 1;
+				if (mainStepInRun === 1 && activeRunNo !== 3) {
+					res.end(
+						buildSseToolCall(`w_${activeRunNo}`, "write", {
+							path: "blend.ts",
+							content: `export const k = 0.${activeRunNo};\n`,
+						}),
+					);
+					return;
+				}
+				res.end(buildSseText(`done_${activeRunNo}`, `Done run ${activeRunNo}.`));
+			});
+		});
+
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+		try {
+			const addr = server.address();
+			assert.ok(addr && typeof addr === "object");
+			fs.writeFileSync(
+				path.join(agDir, "models.json"),
+				JSON.stringify({
+					providers: {
+						basalt: {
+							baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+							api: "openai-completions",
+							apiKey: "local",
+							models: [
+								{
+									id: "qwen4-35b",
+									name: "Qwen4-35B-A3B-Test",
+									reasoning: true,
+									input: ["text", "image"],
+									contextWindow: 262144,
+									maxTokens: 49152,
+								},
+							],
+						},
+					},
+				}),
+				"utf8",
+			);
+			fs.writeFileSync(path.join(agDir, "settings.json"), JSON.stringify({ packages: [pkgRoot] }), "utf8");
+
+			const runTurn = (runNo: number, promptText: string) =>
+				new Promise<number | null>((resolve, reject) => {
+					activeRunNo = runNo;
+					mainStepInRun = 0;
+					const child = spawn(
+						piBin,
+						[
+							"--agent-dir",
+							agDir,
+							"--session-dir",
+							sessDir,
+							"--session-id",
+							"fix-loop-persist",
+							"--provider",
+							"basalt",
+							"--model",
+							"qwen4-35b",
+							"--thinking",
+							"high",
+							"--mode",
+							"json",
+							"-p",
+							promptText,
+						],
+						{
+							cwd: wsDir,
+							stdio: ["ignore", "pipe", "pipe"],
+							// Keep verifyGuard ON (interactive/settlement bypassed only via no test suite + 1 tool write; disable settle block via env not needed if we inspect tool_result on step 2!)
+						},
+					);
+					child.on("error", reject);
+					child.on("close", (code) => resolve(code));
+				});
+
+			// Run 1: First DEBUG_AUDIT fix on blend.ts -> NO cross-turn loop warning
+			await runTurn(1, "fix sharp material transition in blend.ts");
+			// Run 2: Second consecutive DEBUG_AUDIT fix on blend.ts -> MUST emit Attempt #2 Cross-Turn Root-Cause Checkpoint!
+			await runTurn(2, "still sharp, fix blend.ts smoother");
+			// Run 3: User moves on to CREATIVE_DESIGN -> clears streak!
+			await runTurn(3, "add a sunrise sky");
+			// Run 4: Fresh DEBUG_AUDIT turn on blend.ts after CREATIVE_DESIGN reset -> Attempt #1 again (NO cross-turn warning!)
+			await runTurn(4, "fix minor shadow offset in blend.ts");
+
+			const run1Tools = toolOutputsSeenByModel.filter((s) => s.startsWith("run1:")).join("\n");
+			const run2Tools = toolOutputsSeenByModel.filter((s) => s.startsWith("run2:")).join("\n");
+			const run4Tools = toolOutputsSeenByModel.filter((s) => s.startsWith("run4:")).join("\n");
+
+			assert.doesNotMatch(run1Tools, /Cross-Turn Root-Cause Checkpoint/);
+			assert.match(run2Tools, /Cross-Turn Root-Cause Checkpoint — Attempt #2 on `blend\.ts`/);
+			assert.doesNotMatch(run4Tools, /Cross-Turn Root-Cause Checkpoint/);
+
+			// System prompt remains 100% invariant across all turns
+			const baseSys = systemPrompts[0]!;
+			for (const sp of systemPrompts) {
+				assert.equal(sp, baseSys);
+			}
+
+			// Verify qwen4-visual-debug skill exists and contains signal-chain & sampleTransect guidance
+			const skillText = fs.readFileSync(
+				path.join(pkgRoot, "skills", "qwen4-visual-debug", "SKILL.md"),
+				"utf8",
+			);
+			assert.match(skillText, /^---\nname: qwen4-visual-debug/m);
+			assert.match(skillText, /Downstream Weight-Crushing/);
+			assert.match(skillText, /sampleTransect/);
+		} finally {
+			server.close();
+			fs.rmSync(wsDir, { recursive: true, force: true });
+			fs.rmSync(agDir, { recursive: true, force: true });
+		}
 	});
 });

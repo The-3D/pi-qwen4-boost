@@ -1,5 +1,5 @@
 /**
- * pi-qwen4-boost (v0.9.1)
+ * pi-qwen4-boost (v0.10.0)
  *
  * General reasoning & software-engineering accuracy booster for Qwen4-35B-A3B
  * and compact-active MoE reasoning models in @earendil-works/pi-coding-agent.
@@ -13,22 +13,25 @@
  *    build/test/probe errors with automatic recovery on clean verification) — with constant
  *    KV-prefix-cache-safe system guidelines, uniform `49k` headroom-clamped output token budgets,
  *    and KV-aligned watermark pruning of older tool screenshots (`MAX_ACTIVE_TOOL_IMAGES = 10 -> 4`).
- * 2. Runaway `bash` Timeout & Child-Worker Memory Guard (`tool_call`): injects a
+ * 2. Cross-Turn Fix-Loop Breaker & Gated-DeltaNet Context-Rot Guard (`tool_result` / `turn_end` /
+ *    `agent_settled`): tracks consecutive `DEBUG_AUDIT` user turns modifying the same file across
+ *    multi-turn sessions (persisted out-of-band via `pi.appendEntry` with zero KV impact) to break
+ *    constant-nudging loops, and surfaces live TUI/model focus warnings past `96k`/`140k` tokens or
+ *    collapsed reasoning depth.
+ * 3. Runaway `bash` Timeout & Child-Worker Memory Guard (`tool_call`): injects a
  *    safe per-command timeout (`90s` default, `180s` cap) so infinite loops cannot
  *    consume entire task budgets, and caps unscoped Jest/Vitest/thread pools (`--maxWorkers=2`)
  *    to prevent host RAM OOM alongside local inference servers.
- * 3. `code_slice`: language-agnostic single/batch symbol slicer (`symbol` / `symbols`)
+ * 4. `code_slice`: language-agnostic single/batch symbol slicer (`symbol` / `symbols`)
  *    and large-file structural outline (`outline: true` or `path` only) with enclosing
  *    class state and cross-workspace caller windows.
- * 4. `verify_probe`: zero-residue ephemeral verification runner (`python` with `src/` +
- *    `$VIRTUAL_ENV` discovery, `node` with extensionless `.ts`/`.tsx`/`tsconfig` `paths` +
- *    strict-repo-safe `tsc --noEmit` type-checking, and `bash`) with negative-coverage
- *    and randomized differential-oracle detection.
- * 5. `adversarial_check`: KV-prefix-cache-aligned parallel verification with unanchored
+ * 5. `verify_probe`: zero-residue ephemeral verification runner (`python`, `node` with native `.ts`/`.tsx`
+ *    + `tsc --noEmit`, `bash`, and `browser` with zoomed ROI crops `capture(label, { clip })` and
+ *    quantitative pixel-gradient `sampleTransect(x1, y1, x2, y2)` measurements).
+ * 6. `adversarial_check`: KV-prefix-cache-aligned parallel verification with unanchored
  *    `Positive Completeness & Parallel-Touchpoint Verifier` + `Negative-Path, Precedence &
- *    Legacy-Compatibility Breaker` (backed by automatic cross-repo parallel touchpoint
- *    discovery and `HEAD` test-mutation auditing) gated by a `Specification Arbitrator`.
- * 6. Two-Tier Negative-Path, Broad-Suite & Pass-to-Pass Regression Gate (`agent_before_settle`)
+ *    Legacy-Compatibility Breaker` gated by a `Specification Arbitrator`.
+ * 7. Two-Tier Negative-Path, Broad-Suite & Pass-to-Pass Regression Gate (`agent_before_settle`)
  *    plus an Edit-Thrash Circuit Breaker (`tool_result`).
  */
 
@@ -114,6 +117,17 @@ export interface PerRunVerificationState {
 	pendingPhaseReevalReason: string;
 	phaseJudgeCallCount: number;
 	imagePruneWatermark: number;
+	consecutiveDebugTurnsByFile: Map<string, number>;
+	currentTurnEditedFiles: Set<string>;
+	activeTurnWasDebug: boolean;
+	turnStreakCommitted: boolean;
+	streakPersistenceDirty: boolean;
+	crossTurnResetWarnedFiles: Set<string>;
+	lastObservedContextTokens: number;
+	lastReasoningTokens: number;
+	shallowThinkingStreak: number;
+	contextRotNoticeTier: number;
+	contextRotModelNoticeShown: boolean;
 }
 
 export interface DuplicateCallGuardState {
@@ -158,6 +172,9 @@ const MAX_PHASE_JUDGE_CALLS = 8;
 const MAX_ACTIVE_TOOL_IMAGES = 10;
 const KEEP_RECENT_TOOL_IMAGES = 4;
 const DEFAULT_MAX_ADVERSARIAL_PER_PROMPT = 1;
+export const CONTEXT_ROT_ELEVATED_TOKENS = 96_000;
+export const CONTEXT_ROT_SEVERE_TOKENS = 140_000;
+export const SHALLOW_THINKING_TOKEN_THRESHOLD = 450;
 
 export const PHASE_PROFILES: Record<ExecutionPhase, PhaseProfile> = {
 	CREATIVE_DESIGN: {
@@ -879,12 +896,12 @@ const VERIFY_PROBE_PARAMS = Type.Object({
 		[Type.Literal("python"), Type.Literal("node"), Type.Literal("bash"), Type.Literal("browser")],
 		{
 			description:
-				"Execution runtime (`python`, `node` — native TypeScript `.ts`/`.tsx` + `tsconfig.json` `paths` — `bash`, or `browser` — auto-builds & serves web/UI/WebGL workspaces in-process, opens 1920x1080 hardware-WebGL2 Playwright Chromium with `{ page, context, url, capture, assert }`, reports WebGL adapter + live FPS & console/shader errors, and returns screenshots directly as multimodal images).",
+				"Execution runtime (`python`, `node` — native TypeScript `.ts`/`.tsx` + `tsconfig.json` `paths` — `bash`, or `browser` — auto-builds & serves web/UI/WebGL workspaces in-process, opens 1920x1080 hardware-WebGL2 Playwright Chromium with `{ page, context, url, capture, sampleTransect, assert }`, supports zoomed ROI crops via `capture('zoom', { clip: 'center' | { x, y, width, height } | selector })` and numeric pixel-gradient seam checks via `sampleTransect(x1, y1, x2, y2, { steps, label })`, and returns screenshots as multimodal images).",
 		},
 	),
 	code: Type.String({
 		description:
-			"Self-contained verification script (or async `{ page, url, capture, assert }` body when `runtime='browser'`; pass `await capture('label')` after UI interactions to inspect multiple visual states). Auto-cleans temporary files with zero repo residue.",
+			"Self-contained verification script (or async `{ page, url, capture, sampleTransect, assert }` body when `runtime='browser'`; use `await capture('zoom', { clip })` for native-pixel closeups and `await sampleTransect(x1, y1, x2, y2)` to measure transition smoothness numerically). Auto-cleans temporary files with zero repo residue.",
 	}),
 	timeoutMs: Type.Optional(
 		Type.Number({
@@ -1145,6 +1162,135 @@ export function evaluateEditThrash(
 	);
 }
 
+export interface ContextRotAssessment {
+	tier: 0 | 1 | 2;
+	footerBadge: string;
+	uiNotification?: string;
+	modelFocusNotice?: string;
+}
+
+export function evaluateContextRotStatus(options: {
+	contextTokens: number;
+	shallowThinkingStreak: number;
+	lastReasoningTokens?: number;
+	phase?: ExecutionPhase;
+}): ContextRotAssessment {
+	const tokens = Math.max(0, Math.round(options.contextTokens || 0));
+	if (tokens < CONTEXT_ROT_ELEVATED_TOKENS) {
+		return { tier: 0, footerBadge: "" };
+	}
+	const kLabel = `${Math.round(tokens / 1000)}k`;
+	const severe =
+		tokens >= CONTEXT_ROT_SEVERE_TOKENS ||
+		(tokens >= CONTEXT_ROT_ELEVATED_TOKENS && options.shallowThinkingStreak >= 2);
+	if (severe) {
+		const reasonNote =
+			options.shallowThinkingStreak >= 2 && (options.lastReasoningTokens ?? 0) > 0
+				? ` and recent reasoning collapsed to ~${options.lastReasoningTokens} tokens`
+				: "";
+		return {
+			tier: 2,
+			footerBadge: ` [CTX-ROT ${kLabel}: /compact]`,
+			uiNotification:
+				`qwen4-boost: High context-rot risk (${kLabel} tokens${reasonNote}) — hybrid linear-attention precision degrades over long edit histories. Run /compact or start a fresh session if iterations stall.`,
+			modelFocusNotice:
+				`[Long-Context Focus Guard (${kLabel} tokens)] Transcript depth is high${reasonNote}; earlier failed attempts in context can anchor repetitive constant-tweaking. ` +
+				`Ground your next step strictly on the current on-disk file state, derive the governing logic/math from first principles, and verify quantitatively via \`verify_probe\` (mention \`/compact\` to the user if further interactive rounds are needed).`,
+		};
+	}
+	return {
+		tier: 1,
+		footerBadge: ` [CTX ${kLabel}: /compact advised]`,
+		uiNotification:
+			`qwen4-boost: Context reached ${kLabel} tokens — consider /compact before starting new debugging loops so hybrid linear-attention state stays sharp.`,
+	};
+}
+
+export function commitCompletedTurnDebugStreak(state: {
+	consecutiveDebugTurnsByFile: Map<string, number>;
+	currentTurnEditedFiles: Set<string>;
+	activeTurnWasDebug: boolean;
+	turnStreakCommitted: boolean;
+	streakPersistenceDirty?: boolean;
+}): boolean {
+	if (state.turnStreakCommitted || state.currentTurnEditedFiles.size === 0) {
+		return false;
+	}
+	state.turnStreakCommitted = true;
+	if (state.activeTurnWasDebug) {
+		const next = new Map<string, number>();
+		for (const rel of state.currentTurnEditedFiles) {
+			if (!TEST_FILE_PATH_RE.test(rel) && !DOC_ONLY_FILE_RE.test(rel)) {
+				next.set(rel, (state.consecutiveDebugTurnsByFile.get(rel) ?? 0) + 1);
+			}
+		}
+		state.consecutiveDebugTurnsByFile.clear();
+		for (const [k, v] of next) {
+			state.consecutiveDebugTurnsByFile.set(k, v);
+		}
+	} else {
+		state.consecutiveDebugTurnsByFile.clear();
+	}
+	state.currentTurnEditedFiles.clear();
+	state.streakPersistenceDirty = true;
+	return true;
+}
+
+export function evaluateCrossTurnFixLoop(
+	relPath: string,
+	priorConsecutiveDebugTurns: number,
+	alreadyWarnedFilesInTurn: Set<string>,
+	options: {
+		phase: ExecutionPhase;
+		errorOverrideActive?: boolean;
+		contextTokens?: number;
+		shallowThinkingStreak?: number;
+	},
+): string | null {
+	if (
+		!relPath ||
+		TEST_FILE_PATH_RE.test(relPath) ||
+		DOC_ONLY_FILE_RE.test(relPath) ||
+		LOCK_OR_GENERATED_FILE_RE.test(relPath)
+	) {
+		return null;
+	}
+	const isDebug = options.phase === "DEBUG_AUDIT" || Boolean(options.errorOverrideActive);
+	if (!isDebug || priorConsecutiveDebugTurns < 1) {
+		return null;
+	}
+	if (alreadyWarnedFilesInTurn.has(relPath)) {
+		return null;
+	}
+	alreadyWarnedFilesInTurn.add(relPath);
+
+	const probeGuidance =
+		`measure the exact input-to-output behavior in \`verify_probe\` — for visual, UI, Canvas, or WebGL/shader outputs, inspect a zoomed ROI crop (\`await capture("zoom", { clip: "center" })\` or \`{ clip: { x, y, width: 320, height: 320 } }\`) + numeric pixel transect (\`await sampleTransect(x1, y1, x2, y2)\`) or false-color diagnostic mask rather than relying on downsampled full-screen screenshots`;
+
+	const attemptNo = priorConsecutiveDebugTurns + 1;
+	if (priorConsecutiveDebugTurns === 1) {
+		return (
+			`[Cross-Turn Root-Cause Checkpoint — Attempt #${attemptNo} on \`${relPath}\`] \`${relPath}\` was already modified in the previous debugging turn without resolving the defect. ` +
+			`Do NOT merely nudge constants, thresholds, or coefficients on the existing expression: ` +
+			`1) Trace the full upstream-to-downstream pipeline acting on this value (check whether a downstream normalization, exponent/\`pow\`, clamp/step, cache, or parallel codepath crushes or overrides your change), and ` +
+			`2) ${probeGuidance}.`
+		);
+	}
+
+	const highCtxSuffix =
+		(options.contextTokens ?? 0) >= CONTEXT_ROT_ELEVATED_TOKENS || (options.shallowThinkingStreak ?? 0) >= 2
+			? ` Context is also deep (${Math.max(1, Math.round((options.contextTokens ?? 0) / 1000))}k tokens) — ignore failed formulas from earlier turns and inspect \`git diff HEAD -- ${relPath}\` so accumulated dead tweaks are cleaned out.`
+			: ` Inspect \`git diff HEAD -- ${relPath}\` so accumulated dead tweaks from prior attempts are cleaned out.`;
+
+	return (
+		`[Multi-Turn Fix-Loop Breaker — Attempt #${attemptNo} on \`${relPath}\`: Replace Mechanism, Stop Tuning Parameters] ` +
+		`${priorConsecutiveDebugTurns} consecutive prior debugging turns on \`${relPath}\` did not resolve the user's issue — incremental parameter tuning on the current formula/approach is exhausted. ` +
+		`Before applying another patch: 1) Enumerate every mathematical/state operator in the active chain from raw input to final output from first principles, ` +
+		`2) Replace or restructure the underlying mechanism (rather than adjusting constants on the same equation), and ` +
+		`3) ${probeGuidance}.${highCtxSuffix}`
+	);
+}
+
 export function evaluatePreMaterializationProbe(
 	dirtyFileCount: number,
 	preMaterializationProbeCount: number,
@@ -1230,10 +1376,22 @@ export function createInitialPerRunVerificationState(): PerRunVerificationState 
 		pendingPhaseReevalReason: "",
 		phaseJudgeCallCount: 0,
 		imagePruneWatermark: 0,
+		consecutiveDebugTurnsByFile: new Map<string, number>(),
+		currentTurnEditedFiles: new Set<string>(),
+		activeTurnWasDebug: false,
+		turnStreakCommitted: false,
+		streakPersistenceDirty: false,
+		crossTurnResetWarnedFiles: new Set<string>(),
+		lastObservedContextTokens: 0,
+		lastReasoningTokens: 0,
+		shallowThinkingStreak: 0,
+		contextRotNoticeTier: 0,
+		contextRotModelNoticeShown: false,
 	};
 }
 
 export function resetPerRunVerificationState(state: PerRunVerificationState, cwd?: string): void {
+	commitCompletedTurnDebugStreak(state);
 	state.dirtyCodeFiles.clear();
 	state.preExistingDirtyGitFiles = cwd ? captureGitDirtyAbsPaths(cwd) : new Set<string>();
 	state.verifiedSinceLastEdit = true;
@@ -1272,6 +1430,11 @@ export function resetPerRunVerificationState(state: PerRunVerificationState, cwd
 	state.nonWriteToolsSincePromptStart = 0;
 	state.pendingPhaseReevalReason = "";
 	state.phaseJudgeCallCount = 0;
+	state.currentTurnEditedFiles.clear();
+	state.activeTurnWasDebug = state.lastModelSelectedPhase === "DEBUG_AUDIT";
+	state.turnStreakCommitted = false;
+	state.crossTurnResetWarnedFiles.clear();
+	state.contextRotModelNoticeShown = false;
 }
 
 export function shouldRunPreSettleCheck(event: {
@@ -2575,6 +2738,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 	const triggerErrorOverridePhase = (trigger: string, reason: string, ctx?: ExtensionContext): void => {
 		const prev = runState.currentPhase;
 		runState.errorOverrideActive = true;
+		runState.activeTurnWasDebug = true;
 		runState.currentPhase = "DEBUG_AUDIT";
 		if (prev !== "DEBUG_AUDIT") {
 			appendPhaseLog(trigger, prev, "DEBUG_AUDIT", reason);
@@ -2752,6 +2916,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				digest.userTurnFingerprint &&
 				digest.userTurnFingerprint !== runState.lastJudgedUserTurnFingerprint
 			) {
+				commitCompletedTurnDebugStreak(runState);
 				const prev = runState.currentPhase;
 				runState.lastJudgedUserTurnFingerprint = digest.userTurnFingerprint;
 				runState.errorOverrideActive = false;
@@ -2761,6 +2926,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				runState.filePhaseMemo.clear();
 				runState.nonWriteToolsSincePromptStart = 0;
 				runState.phaseJudgeCallCount = 1;
+				runState.crossTurnResetWarnedFiles.clear();
 
 				const classified = await classifyExecutionPhaseWithModel(
 					ctx,
@@ -2770,6 +2936,11 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				);
 				runState.lastModelSelectedPhase = classified;
 				runState.currentPhase = classified;
+				runState.activeTurnWasDebug = classified === "DEBUG_AUDIT";
+				if (classified !== "DEBUG_AUDIT" && runState.consecutiveDebugTurnsByFile.size > 0) {
+					runState.consecutiveDebugTurnsByFile.clear();
+					runState.streakPersistenceDirty = true;
+				}
 				appendPhaseLog(
 					"turn0_judge",
 					prev,
@@ -2797,6 +2968,9 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					runState.lastModelSelectedPhase,
 				);
 				runState.lastModelSelectedPhase = nextPhase;
+				if (nextPhase === "DEBUG_AUDIT") {
+					runState.activeTurnWasDebug = true;
+				}
 				if (memoTarget) {
 					runState.filePhaseMemo.set(memoTarget, nextPhase);
 				}
@@ -2809,6 +2983,13 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		}
 
 		const usageTokens = ctx.getContextUsage?.()?.tokens ?? null;
+		if (!inOutOfBandJudgeCall && !isInternalSubCallPayload(payloadRec)) {
+			const estTokens = Math.max(usageTokens ?? 0, estimatePayloadPromptTokens(payloadRec));
+			if (estTokens > 0) {
+				runState.lastObservedContextTokens = estTokens;
+				maybeSurfaceContextRotStatus(ctx);
+			}
+		}
 		const activeThinkingLevel =
 			(ctx as { thinkingLevel?: string }).thinkingLevel ?? pi.getThinkingLevel?.();
 		return applyProviderRequestGuards(
@@ -2913,10 +3094,80 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("session_compact", () => {
+	pi.on("session_compact", (_event, ctx) => {
 		if (!isBoostEnabled()) return;
+		runState.lastObservedContextTokens = 0;
+		runState.shallowThinkingStreak = 0;
+		runState.contextRotNoticeTier = 0;
+		runState.contextRotModelNoticeShown = false;
 		if (runState.activeUserPrompt.trim()) {
 			runState.pendingPostCompactionSpecRestore = true;
+		}
+		updateFooterStatus(ctx);
+	});
+
+	pi.on("turn_end", (event, ctx) => {
+		if (!isBoostEnabled()) return;
+		const msg = event.message as Partial<AssistantMessage> | undefined;
+		if (!msg || msg.role !== "assistant") return;
+
+		const ctxTokens = ctx.getContextUsage?.()?.tokens ?? 0;
+		const usagePromptTokens =
+			typeof msg.usage?.input === "number"
+				? msg.usage.input +
+					(typeof msg.usage.cacheRead === "number" ? msg.usage.cacheRead : 0) +
+					(typeof msg.usage.cacheWrite === "number" ? msg.usage.cacheWrite : 0)
+				: 0;
+		const bestTokens = Math.max(runState.lastObservedContextTokens, ctxTokens, usagePromptTokens);
+		if (bestTokens > 0) {
+			runState.lastObservedContextTokens = bestTokens;
+		}
+
+		let estReasoning =
+			typeof msg.usage?.reasoning === "number" && msg.usage.reasoning > 0 ? msg.usage.reasoning : 0;
+		if (estReasoning === 0 && Array.isArray(msg.content)) {
+			let thinkingChars = 0;
+			for (const blk of msg.content) {
+				if (blk && typeof blk === "object" && (blk as { type?: string }).type === "thinking") {
+					const t = (blk as { thinking?: unknown }).thinking;
+					if (typeof t === "string") thinkingChars += t.length;
+				}
+			}
+			if (thinkingChars > 0) {
+				estReasoning = Math.ceil(thinkingChars / 3.7);
+			}
+		}
+		runState.lastReasoningTokens = estReasoning;
+
+		const activeThinking = (ctx as { thinkingLevel?: string }).thinkingLevel ?? pi.getThinkingLevel?.();
+		const reasoningExpected = Boolean(ctx.model?.reasoning) && activeThinking !== "off";
+		if (reasoningExpected && runState.lastObservedContextTokens >= CONTEXT_ROT_ELEVATED_TOKENS) {
+			if (estReasoning < SHALLOW_THINKING_TOKEN_THRESHOLD) {
+				runState.shallowThinkingStreak += 1;
+			} else if (estReasoning >= SHALLOW_THINKING_TOKEN_THRESHOLD * 2) {
+				runState.shallowThinkingStreak = 0;
+			}
+		} else if (runState.lastObservedContextTokens < CONTEXT_ROT_ELEVATED_TOKENS) {
+			runState.shallowThinkingStreak = 0;
+		}
+
+		maybeSurfaceContextRotStatus(ctx);
+	});
+
+	pi.on("agent_settled", (event) => {
+		if (!isBoostEnabled() || event.aborted) return;
+		commitCompletedTurnDebugStreak(runState);
+		if (runState.streakPersistenceDirty) {
+			runState.streakPersistenceDirty = false;
+			try {
+				pi.appendEntry("qwen4-boost-debug-streak", {
+					streaks: Object.fromEntries(runState.consecutiveDebugTurnsByFile),
+					phase: runState.currentPhase,
+					shallowThinkingStreak: runState.shallowThinkingStreak,
+				});
+			} catch {
+				// ignore persistence errors in mock harnesses
+			}
 		}
 	});
 
@@ -2942,13 +3193,45 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 
 		if (event.toolName === "code_slice" && !event.isError) {
 			runState.codeSliceUsed = true;
-			if (normRel) runState.consecutiveEditErrorsByFile.delete(normRel);
+			if (normRel) {
+				runState.consecutiveEditErrorsByFile.delete(normRel);
+				if (config.verifyGuard) {
+					const loopMsg = evaluateCrossTurnFixLoop(
+						normRel,
+						runState.consecutiveDebugTurnsByFile.get(normRel) ?? 0,
+						runState.crossTurnResetWarnedFiles,
+						{
+							phase: runState.currentPhase,
+							errorOverrideActive: runState.errorOverrideActive,
+							contextTokens: runState.lastObservedContextTokens,
+							shallowThinkingStreak: runState.shallowThinkingStreak,
+						},
+					);
+					if (loopMsg) trailingNotices.push(loopMsg);
+				}
+			}
 		}
 
 		// Surface a lightweight outline/slice hint when `read` truncates a large source file,
 		// and record any read image file so multimodal `adversarial_check` can inspect it too.
 		if (event.toolName === "read" && !event.isError) {
-			if (normRel) runState.consecutiveEditErrorsByFile.delete(normRel);
+			if (normRel) {
+				runState.consecutiveEditErrorsByFile.delete(normRel);
+				if (config.verifyGuard) {
+					const loopMsg = evaluateCrossTurnFixLoop(
+						normRel,
+						runState.consecutiveDebugTurnsByFile.get(normRel) ?? 0,
+						runState.crossTurnResetWarnedFiles,
+						{
+							phase: runState.currentPhase,
+							errorOverrideActive: runState.errorOverrideActive,
+							contextTokens: runState.lastObservedContextTokens,
+							shallowThinkingStreak: runState.shallowThinkingStreak,
+						},
+					);
+					if (loopMsg) trailingNotices.push(loopMsg);
+				}
+			}
 			const readImg = event.content?.find((b) => b.type === "image") as
 				| { type: "image"; data?: string; mimeType?: string }
 				| undefined;
@@ -3051,6 +3334,10 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				}
 				if (rawPath && !DOC_ONLY_FILE_RE.test(rawPath) && !LOCK_OR_GENERATED_FILE_RE.test(rawPath)) {
 					runState.dirtyCodeFiles.add(rawPath);
+					if (normRel) {
+						runState.currentTurnEditedFiles.add(normRel);
+						runState.turnStreakCommitted = false;
+					}
 					runState.verifiedSinceLastEdit = false;
 
 					const fileEditCount = (runState.editCountsByFile.get(normRel) ?? 0) + 1;
@@ -3085,6 +3372,42 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 					}
 
 					if (config.verifyGuard) {
+						let emittedCrossTurnLoopMsg = false;
+						if (normRel) {
+							const crossTurnMsg = evaluateCrossTurnFixLoop(
+								normRel,
+								runState.consecutiveDebugTurnsByFile.get(normRel) ?? 0,
+								runState.crossTurnResetWarnedFiles,
+								{
+									phase: runState.currentPhase,
+									errorOverrideActive: runState.errorOverrideActive,
+									contextTokens: runState.lastObservedContextTokens,
+									shallowThinkingStreak: runState.shallowThinkingStreak,
+								},
+							);
+							if (crossTurnMsg) {
+								emittedCrossTurnLoopMsg = true;
+								trailingNotices.push(crossTurnMsg);
+							}
+						}
+
+						if (
+							!emittedCrossTurnLoopMsg &&
+							!runState.contextRotModelNoticeShown &&
+							(runState.currentPhase === "DEBUG_AUDIT" || runState.errorOverrideActive)
+						) {
+							const rot = evaluateContextRotStatus({
+								contextTokens: runState.lastObservedContextTokens,
+								shallowThinkingStreak: runState.shallowThinkingStreak,
+								lastReasoningTokens: runState.lastReasoningTokens,
+								phase: runState.currentPhase,
+							});
+							if (rot.tier === 2 && rot.modelFocusNotice) {
+								runState.contextRotModelNoticeShown = true;
+								trailingNotices.push(rot.modelFocusNotice);
+							}
+						}
+
 						const thrashMsg = evaluateEditThrash(
 							normRel,
 							fileEditCount,
@@ -3362,12 +3685,12 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		name: "verify_probe",
 		label: "Verify Probe",
 		description:
-			"Execute a self-contained verification script (`python`, `node` with native TypeScript `.ts`/`.tsx` and optional `checkTypes: true`, `bash`, or `browser` — which auto-builds & serves web/UI/Canvas/WebGL apps in-process, launches 1920x1080 hardware-WebGL2 Playwright Chromium with `{ page, context, url, capture, assert }`, checks console/shader errors & live FPS, and returns lossless PNG screenshots as multimodal images) with automatic cleanup so zero untracked files remain in the repository.",
+			"Execute a self-contained verification script (`python`, `node` with native TypeScript `.ts`/`.tsx` and optional `checkTypes: true`, `bash`, or `browser` — which auto-builds & serves web/UI/Canvas/WebGL apps in-process, launches 1920x1080 hardware-WebGL2 Playwright Chromium with `{ page, context, url, capture, sampleTransect, assert }`, supports native-pixel zoomed crops via `capture('zoom', { clip })` and quantitative pixel-gradient seam checks via `sampleTransect(x1, y1, x2, y2)`, checks console/shader errors & live FPS, and returns PNG screenshots as multimodal images) with automatic cleanup so zero untracked files remain in the repository.",
 		promptSnippet:
-			"Run an auto-cleaned Python, TypeScript/Node, Bash, or Headless-Browser/WebGL2 visual verification probe with zero repo residue",
+			"Run an auto-cleaned Python, TypeScript/Node, Bash, or Headless-Browser/WebGL2 visual & pixel-transect verification probe with zero repo residue",
 		promptGuidelines: [
 			"Prefer `verify_probe` (`python`, `node` for TypeScript/ESM + `checkTypes: true`, or `browser` for self-testing web/UI/Canvas/3D WebGL code you are building) over writing temporary scratch test files in the repo. However, if the user explicitly asks you to launch a browser, open a web page, or start a live dev server for them to view interactively, open/start it directly for them.",
-			"When self-testing web, UI, or 3D WebGL code changes, call `verify_probe(runtime='browser', code=\"await capture('hero'); ...\")` to inspect rendered screenshots, check live FPS, and verify zero console/WebGL shader errors.",
+			"When self-testing web, UI, or 3D WebGL code changes, call `verify_probe(runtime='browser', code=\"await capture('hero'); ...\")` to inspect rendered screenshots, check live FPS, and verify zero console/WebGL shader errors; when diagnosing fine visual details, seams, or material/color transitions, capture a zoomed ROI crop (`await capture('zoom', { clip: 'center' })` or `{ clip: { x, y, width: 320, height: 320 } }`) and measure pixel smoothness quantitatively via `await sampleTransect(x1, y1, x2, y2)` instead of relying on downsampled full-screen screenshots.",
 			"When verifying non-trivial code changes with `verify_probe`, include negative, conflict & backward-compatibility assertions alongside happy paths: invalid/malformed inputs (`try/except` or `assert.throws`), opt-out/disabled options (`false`/`None`), explicit-vs-implicit override precedence, empty/null boundaries, and legacy/default caller behavior.",
 		],
 		annotations: {
@@ -3446,7 +3769,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			> = [{ type: "text", text: outputText }];
 
 			if (runtime === "browser" && browserCaptures.length > 0 && ctx.model?.input?.includes("image")) {
-				for (const cap of browserCaptures.slice(0, 3)) {
+				for (const cap of browserCaptures.slice(0, 4)) {
 					contentBlocks.push({
 						type: "image",
 						mimeType: cap.mimeType,
@@ -3455,8 +3778,15 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				}
 			}
 
+			const transectSummary =
+				res.browser && res.browser.transects.length > 0
+					? `, transects=[${res.browser.transects
+							.slice(0, 4)
+							.map((t) => `${t.label}:${t.regime}(width=${t.transitionWidthPx}px,ratio=${t.sharpnessRatio})`)
+							.join("; ")}]`
+					: "";
 			const browserTelemetry = res.browser
-				? `fps=${res.browser.fps}${res.browser.gpuRenderer ? ` (headless test adapter: ${res.browser.gpuRenderer})` : ""}, pageErrors=${res.browser.pageErrors.length}, shaderErrors=${res.browser.shaderErrors.length}, consoleErrors=${res.browser.consoleErrors.length}${res.browser.visualMetrics ? `, nonBlack=${res.browser.visualMetrics.nonBlackPct}%, colorBuckets=${res.browser.visualMetrics.distinctColorBuckets}, lumP50=${res.browser.visualMetrics.luminanceP50}, dynRange=${res.browser.visualMetrics.dynamicRange}` : ""}`
+				? `fps=${res.browser.fps}${res.browser.gpuRenderer ? ` (headless test adapter: ${res.browser.gpuRenderer})` : ""}, pageErrors=${res.browser.pageErrors.length}, shaderErrors=${res.browser.shaderErrors.length}, consoleErrors=${res.browser.consoleErrors.length}${res.browser.visualMetrics ? `, nonBlack=${res.browser.visualMetrics.nonBlackPct}%, colorBuckets=${res.browser.visualMetrics.distinctColorBuckets}, lumP50=${res.browser.visualMetrics.luminanceP50}, dynRange=${res.browser.visualMetrics.dynamicRange}` : ""}${transectSummary}`
 				: undefined;
 
 			return {
@@ -3753,13 +4083,81 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			isPhaseJudgeEnabled() && guardActive
 				? `:${runState.currentPhase}@${PHASE_PROFILES[runState.currentPhase].temperature}`
 				: "";
-		ctx.ui.setStatus("qwen4-boost", isBoostEnabled() ? `qwen4-boost:on${phaseSuffix}` : undefined);
+		const rotBadge = guardActive
+			? evaluateContextRotStatus({
+					contextTokens: runState.lastObservedContextTokens,
+					shallowThinkingStreak: runState.shallowThinkingStreak,
+					lastReasoningTokens: runState.lastReasoningTokens,
+					phase: runState.currentPhase,
+				}).footerBadge
+			: "";
+		ctx.ui.setStatus("qwen4-boost", isBoostEnabled() ? `qwen4-boost:on${phaseSuffix}${rotBadge}` : undefined);
+	};
+
+	const maybeSurfaceContextRotStatus = (ctx: ExtensionContext) => {
+		updateFooterStatus(ctx);
+		if (!ctx.hasUI || !shouldApplyTokenGuard(ctx.model, config.forceAllModels)) return;
+		const rot = evaluateContextRotStatus({
+			contextTokens: runState.lastObservedContextTokens,
+			shallowThinkingStreak: runState.shallowThinkingStreak,
+			lastReasoningTokens: runState.lastReasoningTokens,
+			phase: runState.currentPhase,
+		});
+		if (rot.tier > runState.contextRotNoticeTier && rot.uiNotification) {
+			runState.contextRotNoticeTier = rot.tier;
+			ctx.ui.notify(rot.uiNotification, "warning");
+		}
 	};
 
 	pi.on("session_start", (_event, ctx) => {
 		runState.lastModelSelectedPhase = "PRECISION_CODE";
 		runState.currentPhase = "PRECISION_CODE";
 		runState.imagePruneWatermark = 0;
+		runState.consecutiveDebugTurnsByFile.clear();
+		runState.currentTurnEditedFiles.clear();
+		runState.activeTurnWasDebug = false;
+		runState.turnStreakCommitted = false;
+		runState.streakPersistenceDirty = false;
+		runState.crossTurnResetWarnedFiles.clear();
+		runState.lastObservedContextTokens = 0;
+		runState.lastReasoningTokens = 0;
+		runState.shallowThinkingStreak = 0;
+		runState.contextRotNoticeTier = 0;
+		runState.contextRotModelNoticeShown = false;
+
+		// Restore cross-turn debug streaks & phase if resuming a persistent session
+		try {
+			const entries =
+				ctx.sessionManager?.getBranch?.() ?? ctx.sessionManager?.getEntries?.() ?? [];
+			for (let i = entries.length - 1; i >= 0; i--) {
+				const ent = entries[i] as { type?: string; customType?: string; data?: unknown } | undefined;
+				if (ent?.type === "custom" && ent.customType === "qwen4-boost-debug-streak" && ent.data && typeof ent.data === "object") {
+					const rec = ent.data as {
+						streaks?: Record<string, unknown>;
+						phase?: unknown;
+						shallowThinkingStreak?: unknown;
+					};
+					if (rec.streaks && typeof rec.streaks === "object") {
+						for (const [fileKey, countVal] of Object.entries(rec.streaks)) {
+							if (typeof countVal === "number" && Number.isFinite(countVal) && countVal > 0) {
+								runState.consecutiveDebugTurnsByFile.set(fileKey, Math.floor(countVal));
+							}
+						}
+					}
+					if (typeof rec.phase === "string" && rec.phase in PHASE_PROFILES) {
+						runState.lastModelSelectedPhase = rec.phase as ExecutionPhase;
+						runState.currentPhase = rec.phase as ExecutionPhase;
+					}
+					if (typeof rec.shallowThinkingStreak === "number" && Number.isFinite(rec.shallowThinkingStreak)) {
+						runState.shallowThinkingStreak = Math.max(0, Math.floor(rec.shallowThinkingStreak));
+					}
+					break;
+				}
+			}
+		} catch {
+			// ignore session restore failures in minimal test contexts
+		}
+
 		resetPerRunVerificationState(runState, ctx.cwd);
 		runState.activeUserPrompt = "";
 		updateFooterStatus(ctx);
@@ -3798,7 +4196,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				? PHASE_PROFILES[runState.currentPhase].temperature
 				: config.codingTemperature;
 			ctx.ui.notify(
-				`pi-qwen4-boost v0.9.1: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
+				`pi-qwen4-boost v0.10.0: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), ctxTokens=${runState.lastObservedContextTokens}(shallowStreak=${runState.shallowThinkingStreak}), debugStreaks=${runState.consecutiveDebugTurnsByFile.size}, tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
 				"info",
 			);
 		},
