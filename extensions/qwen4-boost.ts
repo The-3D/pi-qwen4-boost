@@ -1,5 +1,5 @@
 /**
- * pi-qwen4-boost (v0.10.0)
+ * pi-qwen4-boost (v0.10.1)
  *
  * General reasoning & software-engineering accuracy booster for Qwen4-35B-A3B
  * and compact-active MoE reasoning models in @earendil-works/pi-coding-agent.
@@ -13,11 +13,12 @@
  *    build/test/probe errors with automatic recovery on clean verification) — with constant
  *    KV-prefix-cache-safe system guidelines, uniform `49k` headroom-clamped output token budgets,
  *    and KV-aligned watermark pruning of older tool screenshots (`MAX_ACTIVE_TOOL_IMAGES = 10 -> 4`).
- * 2. Cross-Turn Fix-Loop Breaker & Gated-DeltaNet Context-Rot Guard (`tool_result` / `turn_end` /
- *    `agent_settled`): tracks consecutive `DEBUG_AUDIT` user turns modifying the same file across
- *    multi-turn sessions (persisted out-of-band via `pi.appendEntry` with zero KV impact) to break
- *    constant-nudging loops, and surfaces live TUI/model focus warnings past `96k`/`140k` tokens or
- *    collapsed reasoning depth.
+ * 2. Cross-Turn Fix-Loop Breaker & Behavioral Trajectory-Poisoning Guard (`tool_result` / `turn_end` /
+ *    `agent_settled` / `session_tree`): tracks consecutive `DEBUG_AUDIT` user turns modifying the same
+ *    file across multi-turn sessions (persisted out-of-band via `pi.appendEntry` with zero KV impact) to
+ *    break constant-nudging loops, and flags poisoned trajectories strictly on actual behavioral collapse
+ *    (repeated same-file debug turns + collapsed `< 450`-token reasoning, recommending `/tree` branch rewind
+ *    while never nagging clean `100k-262k+` long-context sessions).
  * 3. Runaway `bash` Timeout & Child-Worker Memory Guard (`tool_call`): injects a
  *    safe per-command timeout (`90s` default, `180s` cap) so infinite loops cannot
  *    consume entire task budgets, and caps unscoped Jest/Vitest/thread pools (`--maxWorkers=2`)
@@ -172,8 +173,6 @@ const MAX_PHASE_JUDGE_CALLS = 8;
 const MAX_ACTIVE_TOOL_IMAGES = 10;
 const KEEP_RECENT_TOOL_IMAGES = 4;
 const DEFAULT_MAX_ADVERSARIAL_PER_PROMPT = 1;
-export const CONTEXT_ROT_ELEVATED_TOKENS = 96_000;
-export const CONTEXT_ROT_SEVERE_TOKENS = 140_000;
 export const SHALLOW_THINKING_TOKEN_THRESHOLD = 450;
 
 export const PHASE_PROFILES: Record<ExecutionPhase, PhaseProfile> = {
@@ -1169,40 +1168,60 @@ export interface ContextRotAssessment {
 	modelFocusNotice?: string;
 }
 
+export function getMaxDebugTurnStreak(streaks?: ReadonlyMap<string, number> | null): number {
+	if (!streaks || streaks.size === 0) return 0;
+	let max = 0;
+	for (const count of streaks.values()) {
+		if (count > max) max = count;
+	}
+	return max;
+}
+
 export function evaluateContextRotStatus(options: {
-	contextTokens: number;
+	maxDebugTurnStreak: number;
 	shallowThinkingStreak: number;
 	lastReasoningTokens?: number;
 	phase?: ExecutionPhase;
+	errorOverrideActive?: boolean;
+	contextTokens?: number;
 }): ContextRotAssessment {
-	const tokens = Math.max(0, Math.round(options.contextTokens || 0));
-	if (tokens < CONTEXT_ROT_ELEVATED_TOKENS) {
+	const isDebug =
+		options.phase === undefined ||
+		options.phase === "DEBUG_AUDIT" ||
+		Boolean(options.errorOverrideActive);
+	const debugStreak = Math.max(0, Math.floor(options.maxDebugTurnStreak || 0));
+	const shallowStreak = Math.max(0, Math.floor(options.shallowThinkingStreak || 0));
+
+	// Never nag on raw token count: clean 100k-262k+ long-context sessions return tier 0.
+	// Only flag actual behavioral trajectory poisoning: repeated failed DEBUG_AUDIT turns
+	// on the same file combined with collapsed (< 450-token) reasoning chains.
+	if (!isDebug || debugStreak < 1 || shallowStreak < 2) {
 		return { tier: 0, footerBadge: "" };
 	}
-	const kLabel = `${Math.round(tokens / 1000)}k`;
-	const severe =
-		tokens >= CONTEXT_ROT_SEVERE_TOKENS ||
-		(tokens >= CONTEXT_ROT_ELEVATED_TOKENS && options.shallowThinkingStreak >= 2);
-	if (severe) {
-		const reasonNote =
-			options.shallowThinkingStreak >= 2 && (options.lastReasoningTokens ?? 0) > 0
-				? ` and recent reasoning collapsed to ~${options.lastReasoningTokens} tokens`
-				: "";
+
+	const reasonNote =
+		(options.lastReasoningTokens ?? 0) > 0
+			? ` (~${options.lastReasoningTokens} thinking tokens)`
+			: "";
+
+	if (debugStreak >= 2) {
+		const attemptNo = debugStreak + 1;
 		return {
 			tier: 2,
-			footerBadge: ` [CTX-ROT ${kLabel}: /compact]`,
+			footerBadge: " [POISONED-LOOP: /tree rewind]",
 			uiNotification:
-				`qwen4-boost: High context-rot risk (${kLabel} tokens${reasonNote}) — hybrid linear-attention precision degrades over long edit histories. Run /compact or start a fresh session if iterations stall.`,
+				`qwen4-boost: Trajectory poisoning detected (attempt #${attemptNo} on the same file with collapsed reasoning${reasonNote}) — use /tree (or double-Esc, skip summary) to rewind failed attempts while keeping earlier project context.`,
 			modelFocusNotice:
-				`[Long-Context Focus Guard (${kLabel} tokens)] Transcript depth is high${reasonNote}; earlier failed attempts in context can anchor repetitive constant-tweaking. ` +
-				`Ground your next step strictly on the current on-disk file state, derive the governing logic/math from first principles, and verify quantitatively via \`verify_probe\` (mention \`/compact\` to the user if further interactive rounds are needed).`,
+				`[Trajectory-Poisoning Focus Guard] ${debugStreak} prior failed debugging turns in this transcript coincided with collapsed reasoning depth${reasonNote} — do NOT imitate or nudge constants from earlier failed turns. ` +
+				`Re-derive the governing mechanism from first principles with full step-by-step analysis, verify quantitatively via \`verify_probe\`, and suggest \`/tree\` branch rewind to the user if this attempt does not resolve it.`,
 		};
 	}
+
 	return {
 		tier: 1,
-		footerBadge: ` [CTX ${kLabel}: /compact advised]`,
+		footerBadge: " [LOOP+SHALLOW-THINK: /tree advised]",
 		uiNotification:
-			`qwen4-boost: Context reached ${kLabel} tokens — consider /compact before starting new debugging loops so hybrid linear-attention state stays sharp.`,
+			`qwen4-boost: Reasoning depth dropped${reasonNote} on a repeated file fix — if stuck, use /tree (double-Esc, skip summary) to prune failed turns without losing earlier project context.`,
 	};
 }
 
@@ -1277,9 +1296,9 @@ export function evaluateCrossTurnFixLoop(
 		);
 	}
 
-	const highCtxSuffix =
-		(options.contextTokens ?? 0) >= CONTEXT_ROT_ELEVATED_TOKENS || (options.shallowThinkingStreak ?? 0) >= 2
-			? ` Context is also deep (${Math.max(1, Math.round((options.contextTokens ?? 0) / 1000))}k tokens) — ignore failed formulas from earlier turns and inspect \`git diff HEAD -- ${relPath}\` so accumulated dead tweaks are cleaned out.`
+	const poisonedSuffix =
+		(options.shallowThinkingStreak ?? 0) >= 2
+			? ` Recent reasoning depth also dropped across failed turns — do NOT imitate earlier short patches in context; inspect \`git diff HEAD -- ${relPath}\` to clean out accumulated dead tweaks (and suggest \`/tree\` branch rewind if needed).`
 			: ` Inspect \`git diff HEAD -- ${relPath}\` so accumulated dead tweaks from prior attempts are cleaned out.`;
 
 	return (
@@ -1287,7 +1306,7 @@ export function evaluateCrossTurnFixLoop(
 		`${priorConsecutiveDebugTurns} consecutive prior debugging turns on \`${relPath}\` did not resolve the user's issue — incremental parameter tuning on the current formula/approach is exhausted. ` +
 		`Before applying another patch: 1) Enumerate every mathematical/state operator in the active chain from raw input to final output from first principles, ` +
 		`2) Replace or restructure the underlying mechanism (rather than adjusting constants on the same equation), and ` +
-		`3) ${probeGuidance}.${highCtxSuffix}`
+		`3) ${probeGuidance}.${poisonedSuffix}`
 	);
 }
 
@@ -2937,9 +2956,13 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				runState.lastModelSelectedPhase = classified;
 				runState.currentPhase = classified;
 				runState.activeTurnWasDebug = classified === "DEBUG_AUDIT";
-				if (classified !== "DEBUG_AUDIT" && runState.consecutiveDebugTurnsByFile.size > 0) {
-					runState.consecutiveDebugTurnsByFile.clear();
-					runState.streakPersistenceDirty = true;
+				if (classified !== "DEBUG_AUDIT") {
+					if (runState.consecutiveDebugTurnsByFile.size > 0 || runState.shallowThinkingStreak > 0) {
+						runState.consecutiveDebugTurnsByFile.clear();
+						runState.shallowThinkingStreak = 0;
+						runState.streakPersistenceDirty = true;
+					}
+					runState.contextRotNoticeTier = 0;
 				}
 				appendPhaseLog(
 					"turn0_judge",
@@ -2987,7 +3010,6 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 			const estTokens = Math.max(usageTokens ?? 0, estimatePayloadPromptTokens(payloadRec));
 			if (estTokens > 0) {
 				runState.lastObservedContextTokens = estTokens;
-				maybeSurfaceContextRotStatus(ctx);
 			}
 		}
 		const activeThinkingLevel =
@@ -3141,14 +3163,24 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 
 		const activeThinking = (ctx as { thinkingLevel?: string }).thinkingLevel ?? pi.getThinkingLevel?.();
 		const reasoningExpected = Boolean(ctx.model?.reasoning) && activeThinking !== "off";
-		if (reasoningExpected && runState.lastObservedContextTokens >= CONTEXT_ROT_ELEVATED_TOKENS) {
+		const inDebugTurn = runState.currentPhase === "DEBUG_AUDIT" || runState.errorOverrideActive;
+		if (!inDebugTurn) {
+			if (runState.shallowThinkingStreak !== 0) {
+				runState.shallowThinkingStreak = 0;
+				runState.streakPersistenceDirty = true;
+			}
+			runState.contextRotNoticeTier = 0;
+		} else if (reasoningExpected) {
 			if (estReasoning < SHALLOW_THINKING_TOKEN_THRESHOLD) {
 				runState.shallowThinkingStreak += 1;
+				runState.streakPersistenceDirty = true;
 			} else if (estReasoning >= SHALLOW_THINKING_TOKEN_THRESHOLD * 2) {
-				runState.shallowThinkingStreak = 0;
+				if (runState.shallowThinkingStreak !== 0) {
+					runState.shallowThinkingStreak = 0;
+					runState.streakPersistenceDirty = true;
+				}
+				runState.contextRotNoticeTier = 0;
 			}
-		} else if (runState.lastObservedContextTokens < CONTEXT_ROT_ELEVATED_TOKENS) {
-			runState.shallowThinkingStreak = 0;
 		}
 
 		maybeSurfaceContextRotStatus(ctx);
@@ -3397,10 +3429,12 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 							(runState.currentPhase === "DEBUG_AUDIT" || runState.errorOverrideActive)
 						) {
 							const rot = evaluateContextRotStatus({
-								contextTokens: runState.lastObservedContextTokens,
+								maxDebugTurnStreak: getMaxDebugTurnStreak(runState.consecutiveDebugTurnsByFile),
 								shallowThinkingStreak: runState.shallowThinkingStreak,
 								lastReasoningTokens: runState.lastReasoningTokens,
 								phase: runState.currentPhase,
+								errorOverrideActive: runState.errorOverrideActive,
+								contextTokens: runState.lastObservedContextTokens,
 							});
 							if (rot.tier === 2 && rot.modelFocusNotice) {
 								runState.contextRotModelNoticeShown = true;
@@ -4085,10 +4119,12 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				: "";
 		const rotBadge = guardActive
 			? evaluateContextRotStatus({
-					contextTokens: runState.lastObservedContextTokens,
+					maxDebugTurnStreak: getMaxDebugTurnStreak(runState.consecutiveDebugTurnsByFile),
 					shallowThinkingStreak: runState.shallowThinkingStreak,
 					lastReasoningTokens: runState.lastReasoningTokens,
 					phase: runState.currentPhase,
+					errorOverrideActive: runState.errorOverrideActive,
+					contextTokens: runState.lastObservedContextTokens,
 				}).footerBadge
 			: "";
 		ctx.ui.setStatus("qwen4-boost", isBoostEnabled() ? `qwen4-boost:on${phaseSuffix}${rotBadge}` : undefined);
@@ -4098,10 +4134,12 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		updateFooterStatus(ctx);
 		if (!ctx.hasUI || !shouldApplyTokenGuard(ctx.model, config.forceAllModels)) return;
 		const rot = evaluateContextRotStatus({
-			contextTokens: runState.lastObservedContextTokens,
+			maxDebugTurnStreak: getMaxDebugTurnStreak(runState.consecutiveDebugTurnsByFile),
 			shallowThinkingStreak: runState.shallowThinkingStreak,
 			lastReasoningTokens: runState.lastReasoningTokens,
 			phase: runState.currentPhase,
+			errorOverrideActive: runState.errorOverrideActive,
+			contextTokens: runState.lastObservedContextTokens,
 		});
 		if (rot.tier > runState.contextRotNoticeTier && rot.uiNotification) {
 			runState.contextRotNoticeTier = rot.tier;
@@ -4109,24 +4147,20 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		}
 	};
 
-	pi.on("session_start", (_event, ctx) => {
-		runState.lastModelSelectedPhase = "PRECISION_CODE";
-		runState.currentPhase = "PRECISION_CODE";
-		runState.imagePruneWatermark = 0;
+	const restoreBranchDebugState = (ctx: ExtensionContext) => {
 		runState.consecutiveDebugTurnsByFile.clear();
 		runState.currentTurnEditedFiles.clear();
 		runState.activeTurnWasDebug = false;
 		runState.turnStreakCommitted = false;
 		runState.streakPersistenceDirty = false;
 		runState.crossTurnResetWarnedFiles.clear();
-		runState.lastObservedContextTokens = 0;
 		runState.lastReasoningTokens = 0;
 		runState.shallowThinkingStreak = 0;
 		runState.contextRotNoticeTier = 0;
 		runState.contextRotModelNoticeShown = false;
 
-		// Restore cross-turn debug streaks & phase if resuming a persistent session
 		try {
+			// Prefer `getBranch()` so `/tree` rewinds only see entries along the active branch up to newLeafId!
 			const entries =
 				ctx.sessionManager?.getBranch?.() ?? ctx.sessionManager?.getEntries?.() ?? [];
 			for (let i = entries.length - 1; i >= 0; i--) {
@@ -4157,9 +4191,23 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 		} catch {
 			// ignore session restore failures in minimal test contexts
 		}
+	};
 
+	pi.on("session_start", (_event, ctx) => {
+		runState.lastModelSelectedPhase = "PRECISION_CODE";
+		runState.currentPhase = "PRECISION_CODE";
+		runState.imagePruneWatermark = 0;
+		runState.lastObservedContextTokens = 0;
+		restoreBranchDebugState(ctx);
 		resetPerRunVerificationState(runState, ctx.cwd);
 		runState.activeUserPrompt = "";
+		updateFooterStatus(ctx);
+	});
+
+	pi.on("session_tree", (_event, ctx) => {
+		if (!isBoostEnabled()) return;
+		runState.imagePruneWatermark = 0;
+		restoreBranchDebugState(ctx);
 		updateFooterStatus(ctx);
 	});
 
@@ -4196,7 +4244,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				? PHASE_PROFILES[runState.currentPhase].temperature
 				: config.codingTemperature;
 			ctx.ui.notify(
-				`pi-qwen4-boost v0.10.0: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), ctxTokens=${runState.lastObservedContextTokens}(shallowStreak=${runState.shallowThinkingStreak}), debugStreaks=${runState.consecutiveDebugTurnsByFile.size}, tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
+				`pi-qwen4-boost v0.10.1: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), ctxTokens=${runState.lastObservedContextTokens}(shallowStreak=${runState.shallowThinkingStreak}), debugStreaks=${runState.consecutiveDebugTurnsByFile.size}, tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
 				"info",
 			);
 		},

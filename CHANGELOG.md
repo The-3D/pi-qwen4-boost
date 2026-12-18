@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.1
+
+- **Behavioral Trajectory-Poisoning Detection & `/tree` Branch-Rewind Sync (`evaluateContextRotStatus`, `session_tree`)**:
+  - Removed raw token-count `/compact` thresholds (`96k` / `140k`) so clean `100k–262k+` long-context sessions never nag or display context-rot badges.
+  - Triggers trajectory-poisoning warnings (`[LOOP+SHALLOW-THINK: /tree advised]` / `[POISONED-LOOP: /tree rewind]` + `[Trajectory-Poisoning Focus Guard]`) **strictly on actual behavioral collapse**: consecutive failed `DEBUG_AUDIT` turns on the same file (`maxDebugTurnStreak >= 1..2`) combined with collapsed `< 450`-token reasoning chains (`shallowThinkingStreak >= 2`) at any context depth, recommending `/tree` (double-`Esc`) branch rewind rather than `/compact`.
+  - Added a `session_tree` listener that reloads branch-local debug streaks via `ctx.sessionManager.getBranch()` and clears poisoned-loop badges immediately when rewinding to an earlier clean branch.
+
 ## 0.10.0
 
 - **Native-Pixel Zoomed ROI Crops & Quantitative Pixel-Transect Probes (`src/browser-probe.ts`, `verify_probe`)**:

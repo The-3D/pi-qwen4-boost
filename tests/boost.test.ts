@@ -2778,7 +2778,7 @@ assert.equal(custom.height, 180);
 		commitCompletedTurnDebugStreak(st);
 		assert.equal(st.consecutiveDebugTurnsByFile.get("src/terrain.glsl"), 2);
 
-		// Turn 6: Third consecutive DEBUG_AUDIT attempt at 152k tokens -> Tier 2 Multi-Turn Fix-Loop Breaker + deep-context note
+		// Turn 6: Third consecutive DEBUG_AUDIT attempt with collapsed reasoning -> Tier 2 Multi-Turn Fix-Loop Breaker + /tree note
 		resetPerRunVerificationState(st);
 		st.activeTurnWasDebug = true;
 		const warnAttempt3 = evaluateCrossTurnFixLoop(
@@ -2789,21 +2789,71 @@ assert.equal(custom.height, 180);
 		);
 		assert.ok(warnAttempt3);
 		assert.match(warnAttempt3, /\[Multi-Turn Fix-Loop Breaker — Attempt #3 on `src\/terrain\.glsl`/);
-		assert.match(warnAttempt3, /152k tokens/);
+		assert.match(warnAttempt3, /\/tree/);
 
-		// Context-rot tiers
-		assert.equal(evaluateContextRotStatus({ contextTokens: 64_000, shallowThinkingStreak: 0 }).tier, 0);
-		const tier1 = evaluateContextRotStatus({ contextTokens: 104_000, shallowThinkingStreak: 0 });
+		// v0.10.1 behavioral trajectory-poisoning rules:
+		// 1) Clean 240k-token session or healthy deep-thinking debug loop MUST NEVER nag!
+		assert.equal(
+			evaluateContextRotStatus({
+				contextTokens: 240_000,
+				maxDebugTurnStreak: 0,
+				shallowThinkingStreak: 0,
+				phase: "PRECISION_CODE",
+			}).tier,
+			0,
+		);
+		assert.equal(
+			evaluateContextRotStatus({
+				contextTokens: 240_000,
+				maxDebugTurnStreak: 3,
+				shallowThinkingStreak: 0,
+				phase: "DEBUG_AUDIT",
+			}).tier,
+			0,
+		);
+		assert.equal(
+			evaluateContextRotStatus({
+				contextTokens: 180_000,
+				maxDebugTurnStreak: 0,
+				shallowThinkingStreak: 3,
+				phase: "DEBUG_AUDIT",
+			}).tier,
+			0,
+		);
+
+		// 2) Actual behavioral collapse (repeated same-file DEBUG_AUDIT streak + shallow <450-token thinking) triggers at ANY context size (even 38k) and recommends /tree!
+		const tier1 = evaluateContextRotStatus({
+			contextTokens: 38_000,
+			maxDebugTurnStreak: 1,
+			shallowThinkingStreak: 2,
+			lastReasoningTokens: 210,
+			phase: "DEBUG_AUDIT",
+		});
 		assert.equal(tier1.tier, 1);
-		assert.match(tier1.footerBadge, /CTX 104k/);
+		assert.match(tier1.footerBadge, /LOOP\+SHALLOW-THINK: \/tree advised/);
+
 		const tier2Collapsed = evaluateContextRotStatus({
-			contextTokens: 104_000,
+			contextTokens: 38_000,
+			maxDebugTurnStreak: 2,
 			shallowThinkingStreak: 2,
 			lastReasoningTokens: 195,
+			phase: "DEBUG_AUDIT",
 		});
 		assert.equal(tier2Collapsed.tier, 2);
-		assert.match(tier2Collapsed.footerBadge, /CTX-ROT 104k/);
-		assert.match(tier2Collapsed.modelFocusNotice ?? "", /~195 tokens/);
+		assert.match(tier2Collapsed.footerBadge, /POISONED-LOOP: \/tree rewind/);
+		assert.match(tier2Collapsed.modelFocusNotice ?? "", /~195 thinking tokens/);
+		assert.match(tier2Collapsed.modelFocusNotice ?? "", /\/tree/);
+
+		// 3) Leaving DEBUG_AUDIT (e.g. CREATIVE_DESIGN) immediately silences the badge
+		assert.equal(
+			evaluateContextRotStatus({
+				contextTokens: 180_000,
+				maxDebugTurnStreak: 2,
+				shallowThinkingStreak: 3,
+				phase: "CREATIVE_DESIGN",
+			}).tier,
+			0,
+		);
 	});
 
 	it("persists cross-turn DEBUG_AUDIT streaks across multi-process pi --session-id runs via appendEntry with 0 KV-prefix mutation, and resets on CREATIVE_DESIGN", async () => {

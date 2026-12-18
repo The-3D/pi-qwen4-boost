@@ -61,9 +61,9 @@ Models with `~3B` active parameters per token have strong reasoning priors and f
      1. **Unanchored Blind Solver / Requirement Checklist** (solves or extracts every clause from scratch without seeing the candidate patch), and
      2. **Git-Hunk-Aware Grounded Verifier** (attaches file header imports/types plus `±40`-line numbered windows around every `git diff` hunk at any depth in modified files, alongside `git status --porcelain` discovery and unified diffs),
      gated by a conditional **Specification Arbitrator** (`CONFIRMED_DEFECT` vs `FALSE_ALARM_IGNORE`) that blocks false alarms before they can cause regressions.
-5. **Unverified Final Edits & Multi-Turn Debugging Context Rot (`agent_before_settle` Guard, Cross-Turn Fix-Loop Breaker, `qwen4-general` & `qwen4-visual-debug` Skills)**
+5. **Unverified Final Edits & Multi-Turn Trajectory-Poisoning Protection (`agent_before_settle` Guard, Cross-Turn Fix-Loop Breaker, `qwen4-general` & `qwen4-visual-debug` Skills)**
    - Tracks code modifications (`edit` / `write`) per run and triggers a one-shot verification reminder before final settlement if source files were modified without a subsequent passing `verify_probe` or test command.
-   - Breaks multi-turn constant-nudging loops (`v0.10.0`) by tracking consecutive `DEBUG_AUDIT` turns modifying the same file across user prompts (persisted out-of-band via `pi.appendEntry` with zero KV impact), flags `96K+`/`140K+` hybrid linear-attention context saturation and collapsed reasoning depth in the TUI footer (`[CTX-ROT ...: /compact]`), and provides an on-demand `qwen4-visual-debug` skill for 3D/shader/Canvas/CSS root-cause analysis.
+   - Breaks multi-turn constant-nudging loops (`v0.10.1`) by tracking consecutive `DEBUG_AUDIT` turns modifying the same file across user prompts (persisted out-of-band via `pi.appendEntry` with zero KV impact), flags trajectory poisoning strictly on actual behavioral collapse (repeated same-file debug turns + `< 450`-token collapsed reasoning, recommending `/tree` branch rewind and syncing automatically on `session_tree` without nagging clean `100k–262k+` long-context sessions), and provides an on-demand `qwen4-visual-debug` skill for 3D/shader/Canvas/CSS root-cause analysis.
 
 ---
 
