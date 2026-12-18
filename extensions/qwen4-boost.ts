@@ -1,5 +1,5 @@
 /**
- * pi-qwen4-boost (v0.9.0)
+ * pi-qwen4-boost (v0.9.1)
  *
  * General reasoning & software-engineering accuracy booster for Qwen4-35B-A3B
  * and compact-active MoE reasoning models in @earendil-works/pi-coding-agent.
@@ -181,11 +181,11 @@ export const PHASE_PROFILES: Record<ExecutionPhase, PhaseProfile> = {
 export const PHASE_CLASSIFIER_SYSTEM_PROMPT =
 	"You are a context-aware sampling-temperature and execution-phase controller for an autonomous software & design agent.\n" +
 	"Given the multi-turn conversation digest and current tool activity, select the optimal posture for the agent's IMMEDIATE next generation from EXACTLY ONE of:\n" +
-	"- CREATIVE_DESIGN: Actively authoring, styling, or iterating on visual/creative artifacts — HTML/CSS/Tailwind pages, frontend UI/UX layouts, animations, typography/color palettes, 3D modeling/scenes/procedural assets, GLSL/WGSL shaders, Canvas/SVG/WebGL graphics, game feel, or creative design exploration. (When the latest prompt is stateful — e.g. 'continue building', 'do option 2', 'make it cleaner' — resolve what is being built from the preceding turns in the digest.)\n" +
+	"- CREATIVE_DESIGN: Creating NEW visual/creative artifacts, adding new UI/3D/visual features, or open-ended aesthetic restyling & art direction — HTML/CSS/Tailwind layouts, animations, typography/color palettes, 3D modeling/scenes/procedural flora, GLSL/WGSL visual effects, Canvas/SVG/WebGL graphics, or game feel. Do NOT select CREATIVE_DESIGN when the user is asking to FIX a bug, broken visual behavior, rendering/blending/lighting artifact, or layout defect. (When the latest prompt is stateful — e.g. 'continue building', 'do option 2' — resolve what is being built from the preceding turns in the digest.)\n" +
 	"- ARCHITECT: Greenfield multi-file system architecture, high-level project scaffolding, or open-ended structural planning before implementation when primarily non-visual.\n" +
 	"- PRECISION_CODE: Deterministic software engineering & operational execution — algorithms, data structures, math/combinatorics, backend APIs/databases, parsers/compilers, binary/file format encoders & serializers, smart contracts, state/business logic, writing unit/integration tests, OR operational shell/git/dev-server/browser-launch commands (e.g. opening, serving, or previewing an existing page/app without authoring visual design).\n" +
-	"- DEBUG_AUDIT: Code review, work/PR/diff/design critique & auditing (including reviewing work already done earlier in the session or by another model), hunting for bugs/regressions/edge cases, resolving compile/type/runtime/shader/test failures, or security vulnerability analysis.\n" +
-	"Base your choice strictly on what the agent is about to DO NEXT: if an Activity Transition Trigger indicates the agent just shifted to authoring a specific module/file inside a larger task, classify that active module's work; if a previous turn reviewed work in DEBUG_AUDIT and the user now says 'continue building', classify the resumed domain.\n" +
+	"- DEBUG_AUDIT: Code/work/PR/diff/design review & critique, OR diagnosing and fixing ANY bug, broken mechanism, visual/rendering/texture-blending/shadow/camera artifact, shader-math error, CSS/layout glitch, regression, security vulnerability, or compile/type/runtime/test failure — even inside 3D, GLSL/WGSL shader, or frontend UI files and even when no error stack trace exists.\n" +
+	"Base your choice strictly on what the agent is about to DO NEXT: if the active user turn asks to FIX a defect or visual/shader/UI artifact, keep DEBUG_AUDIT throughout diagnosing, editing, and verifying that fix (even when editing shader/3D/UI files); only shift into CREATIVE_DESIGN or PRECISION_CODE when building/expanding/restyling features or when an Activity Transition Trigger shifts to authoring a new feature module.\n" +
 	"Reply with ONLY one line: PHASE: <CREATIVE_DESIGN|ARCHITECT|PRECISION_CODE|DEBUG_AUDIT>";
 
 export function parseExecutionPhase(raw: string, options: { requireTag?: boolean } = {}): ExecutionPhase | null {
@@ -3798,7 +3798,7 @@ export default function qwen4BoostExtension(pi: ExtensionAPI) {
 				? PHASE_PROFILES[runState.currentPhase].temperature
 				: config.codingTemperature;
 			ctx.ui.notify(
-				`pi-qwen4-boost v0.9.0: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
+				`pi-qwen4-boost v0.9.1: enabled=${isBoostEnabled()}, phase=${runState.currentPhase}(errOverride=${runState.errorOverrideActive}, judgeCalls=${runState.phaseJudgeCallCount}), tokenGuard=${tokenGuardActive}, tempGuard=${tempGuardActive}(${activeTemp}), verifyGuard=${config.verifyGuard}, bashGuard=${config.bashGuard}, model=${modelLabel}`,
 				"info",
 			);
 		},

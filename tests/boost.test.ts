@@ -2564,4 +2564,19 @@ describe("v0.9.0 zero-heuristic multi-turn transcript digest router & persistent
 			fs.rmSync(agDir, { recursive: true, force: true });
 		}
 	});
+
+	it("instructs the phase controller in v0.9.1 to route visual/shader/UI defect fixes to DEBUG_AUDIT rather than CREATIVE_DESIGN", () => {
+		assert.match(
+			PHASE_CLASSIFIER_SYSTEM_PROMPT,
+			/Do NOT select CREATIVE_DESIGN when the user is asking to FIX a bug, broken visual behavior, rendering\/blending\/lighting artifact/,
+		);
+		assert.match(
+			PHASE_CLASSIFIER_SYSTEM_PROMPT,
+			/DEBUG_AUDIT:.*visual\/rendering\/texture-blending\/shadow\/camera artifact, shader-math error/,
+		);
+		assert.match(
+			PHASE_CLASSIFIER_SYSTEM_PROMPT,
+			/keep DEBUG_AUDIT throughout diagnosing, editing, and verifying that fix/,
+		);
+	});
 });

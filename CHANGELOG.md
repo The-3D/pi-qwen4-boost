@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.1
+
+- **Visual, Shader & UI Defect-Fix Routing (`PHASE_CLASSIFIER_SYSTEM_PROMPT`)**:
+  - Clarified the boundary between `CREATIVE_DESIGN` (`temp = 1.0`) and `DEBUG_AUDIT` (`temp = 0.5`) in the zero-heuristic transcript-digest router: `CREATIVE_DESIGN` is reserved for creating new visual/UI/3D features or open-ended aesthetic restyling, whereas fixing any user-reported bug, visual/rendering/texture-blending/lighting artifact, shader-math error, or layout defect routes to `DEBUG_AUDIT` (`0.5`) — even when no compiler/runtime error stack trace exists — and stays in `DEBUG_AUDIT` across diagnosing, editing shader/UI files, and verifying the fix.
+
 ## 0.9.0
 
 - **Zero-Heuristic Multi-Turn Transcript Digest Phase & Temperature Router (`buildSessionTranscriptDigest`, `before_provider_request`, `tool_result`)**:
